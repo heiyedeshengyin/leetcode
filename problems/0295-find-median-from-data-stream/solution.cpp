@@ -1,0 +1,74 @@
+// ============================================================
+// LeetCode 295. 数据流的中位数 (Find Median from Data Stream)
+// 难度：困难    标签：设计、双指针、数据流、排序、堆（优先队列）
+// 链接：https://leetcode.cn/problems/find-median-from-data-stream/
+// ============================================================
+// 用法：./lc run 295      编译并运行样例
+//       ./lc bench 295    分析执行用时与内存消耗
+//       ./lc show 295 --statement   查看本地题面
+// 在下面的 class 中实现你的解法；文件末尾的测试入口通常无需修改。
+// ============================================================
+#include "../../include/lc.hpp"
+
+using namespace std;
+class MedianFinder {
+public:
+    MedianFinder() {
+        // TODO(leetcode): 在这里写你的解法
+    }
+
+    void addNum(int num) {
+        // TODO(leetcode): 在这里写你的解法
+    }
+
+    double findMedian() {
+        // TODO(leetcode): 在这里写你的解法
+        return 0.0;
+    }
+};
+
+// ============================================================
+// 自动生成的设计题测试（通常无需修改；可自行在 main 中添加 suite.add）
+// ============================================================
+int main(int argc, char** argv) {
+    lc::TestSuite suite("295. 数据流的中位数 (Find Median from Data Stream)");
+    suite.add("样例 1", "[\"MedianFinder\", \"addNum\", \"addNum\", \"findMedian\", \"addNum\", \"findMedian\"]\n[[], [1], [2], [], [3], []]", "[null,null,null,1.5,null,2.0]", []() -> std::string {
+        std::string lc_out = "[";
+        bool lc_first = true;
+        auto lc_append = [&](const std::string& piece) {
+            if (!lc_first) lc_out += ",";
+            lc_first = false;
+            lc_out += piece;
+        };
+        lc::timed([&] {
+            MedianFinder solver;
+            lc_append("null");
+            {
+                auto lc_arg_0 = 1;
+                solver.addNum(lc_arg_0);
+                lc_append("null");
+            }
+            {
+                auto lc_arg_0 = 2;
+                solver.addNum(lc_arg_0);
+                lc_append("null");
+            }
+            {
+                auto lc_value = solver.findMedian();
+                lc_append(lc::to_json(lc_value));
+            }
+            {
+                auto lc_arg_0 = 3;
+                solver.addNum(lc_arg_0);
+                lc_append("null");
+            }
+            {
+                auto lc_value = solver.findMedian();
+                lc_append(lc::to_json(lc_value));
+            }
+        });
+        lc_out += "]";
+        return lc_out;
+    }, lc::Compare::Float);
+    return suite.run(argc, argv);
+}

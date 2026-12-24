@@ -1,0 +1,974 @@
+#!/usr/bin/env python3
+"""LeetCode 前 500 题本地刷题工具。
+
+只依赖 Python 3 标准库与 g++。题目数据来自 LeetCode 中国站公开接口，
+仅供本地个人刷题使用。
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+DATA_FILE = ROOT / "data" / "problems.json"
+PROBLEMS_DIR = ROOT / "problems"
+BUILD_DIR = ROOT / "build"
+INCLUDE_DIR = ROOT / "include"
+HEADER = INCLUDE_DIR / "lc.hpp"
+
+TODO_MARKER = "TODO(leetcode)"
+DEFAULT_CXXFLAGS = "-std=c++17 -O2 -pipe"
+DIFF_ZH = {"Easy": "简单", "Medium": "中等", "Hard": "困难"}
+DIFF_ORDER = {"Easy": 0, "Medium": 1, "Hard": 2}
+
+
+def use_color() -> bool:
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def paint(text: str, code: str) -> str:
+    if not use_color():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def bold(text: str) -> str:
+    return paint(text, "1")
+
+
+def green(text: str) -> str:
+    return paint(text, "32")
+
+
+def red(text: str) -> str:
+    return paint(text, "31")
+
+
+def yellow(text: str) -> str:
+    return paint(text, "33")
+
+
+def dim(text: str) -> str:
+    return paint(text, "2")
+
+
+def die(message: str, code: int = 1) -> "NoReturn":
+    print(f"错误: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def load_data(required: bool = True) -> dict:
+    if not DATA_FILE.exists():
+        if required:
+            die(
+                "找不到 data/problems.json。\n"
+                "请先运行: python3 scripts/fetch_data.py"
+            )
+        return {"problems": []}
+    try:
+        with DATA_FILE.open(encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as exc:
+        die(f"data/problems.json 不是合法 JSON: {exc}")
+    if not isinstance(data.get("problems"), list):
+        die("data/problems.json 缺少 problems 数组")
+    return data
+
+
+def problems_by_id(data: dict) -> dict[int, dict]:
+    return {int(p["id"]): p for p in data["problems"]}
+
+
+def problem_dir(problem: dict) -> Path:
+    return PROBLEMS_DIR / f"{int(problem['id']):04d}-{problem['slug']}"
+
+
+def source_path(problem: dict) -> Path:
+    return problem_dir(problem) / "solution.cpp"
+
+
+def is_cpp_problem(problem: dict) -> bool:
+    if problem.get("problemType") is not None:
+        return problem["problemType"] == "algorithm"
+    if problem.get("isAlgorithm") is not None:
+        return bool(problem["isAlgorithm"])
+    return bool(problem.get("cppSnippet") or problem.get("metaData"))
+
+
+def problem_title(problem: dict) -> str:
+    zh = problem.get("titleZh") or problem.get("translatedTitle")
+    en = problem.get("title") or ""
+    if zh and zh != en:
+        return f"{zh} ({en})"
+    return en or zh or "?"
+
+
+def problem_tags(problem: dict) -> str:
+    tags = []
+    for tag in problem.get("topics") or []:
+        if isinstance(tag, dict):
+            name = tag.get("nameZh") or tag.get("translatedName") or tag.get("name") or tag.get("slug")
+        else:
+            name = str(tag)
+        if name:
+            tags.append(str(name))
+    return ", ".join(tags)
+
+
+def problem_link(problem: dict) -> str:
+    return f"https://leetcode.cn/problems/{problem['slug']}/"
+
+
+def html_to_text(raw: str) -> str:
+    """把题面 HTML 粗略转为可读纯文本（保留换行和代码内容）。"""
+    if not raw:
+        return ""
+    text = raw
+    # <sup>/<sub> 尽量保留可读性
+    text = re.sub(r"<sup[^>]*>(.*?)</sup>", r"^\1", text, flags=re.S | re.I)
+    text = re.sub(r"<sub[^>]*>(.*?)</sub>", r"_\1", text, flags=re.S | re.I)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</p\s*>", "\n\n", text, flags=re.I)
+    text = re.sub(r"</div\s*>", "\n", text, flags=re.I)
+    text = re.sub(r"</li\s*>", "\n", text, flags=re.I)
+    text = re.sub(r"<li[^>]*>", "- ", text, flags=re.I)
+    text = re.sub(r"</tr\s*>", "\n", text, flags=re.I)
+    text = re.sub(r"</t[dh]\s*>", "  ", text, flags=re.I)
+    text = re.sub(r"</(pre|code)\s*>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text).replace("\u00a0", " ")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def strip_cpp_comments(snippet: str) -> str:
+    if not snippet:
+        return ""
+    text = re.sub(r"/\*.*?\*/", "", snippet, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text.strip()
+
+
+def mark_status(problem: dict) -> str:
+    if not is_cpp_problem(problem):
+        return "非C++"
+    path = source_path(problem)
+    if not path.exists():
+        return "缺失"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return "未知"
+    return "未动" if TODO_MARKER in text else "已编辑"
+
+
+def marker_counts(problem: dict) -> tuple[int, int]:
+    """返回 (剩余 TODO 数, 总数)；无法统计时返回 (0, 0)。"""
+    path = source_path(problem)
+    if not path.exists():
+        return 0, 0
+    text = path.read_text(encoding="utf-8")
+    return text.count(TODO_MARKER), len(re.findall(r"// [-=]+ 自动生成的样例", text))
+
+
+def format_examples(problem: dict, limit: int | None = 3) -> list[str]:
+    examples = problem.get("examples") or []
+    lines: list[str] = []
+    for i, example in enumerate(examples):
+        if limit is not None and i >= limit:
+            break
+        if not isinstance(example, dict):
+            continue
+        inp = example.get("input")
+        out = example.get("output")
+        if inp is None and out is None:
+            continue
+        name = example.get("name") or f"示例 {i + 1}"
+        lines.append(f"  {name}:")
+        if inp is not None:
+            lines.append(f"    输入: {str(inp).strip()}")
+        if out is not None:
+            lines.append(f"    输出: {str(out).strip()}")
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# 编译与运行
+# ---------------------------------------------------------------------------
+
+def compiler() -> str:
+    cxx = os.environ.get("CXX") or "g++"
+    if shutil.which(cxx) is None:
+        die(f"找不到 C++ 编译器 {cxx!r}，请安装 g++ 或设置环境变量 CXX")
+    return cxx
+
+
+def cxxflags() -> list[str]:
+    return shlex.split(os.environ.get("LC_CXXFLAGS", DEFAULT_CXXFLAGS))
+
+
+def exe_path(problem: dict) -> Path:
+    return BUILD_DIR / f"{int(problem['id']):04d}" / "solution"
+
+
+def compile_problem(problem: dict, force: bool = False, quiet: bool = False) -> tuple[bool, str, bool]:
+    """编译一题。返回 (成功, 输出, 是否实际调用了编译器)。"""
+    if not is_cpp_problem(problem):
+        return False, "该题不是 C++ 算法题（数据库/Shell），没有可编译的 C++ 模板。", False
+    src = source_path(problem)
+    if not src.exists():
+        return False, f"源文件不存在: {src.relative_to(ROOT)}", False
+    exe = exe_path(problem)
+    if not force and exe.exists() and HEADER.exists():
+        try:
+            newest_input = max(src.stat().st_mtime, HEADER.stat().st_mtime)
+            if exe.stat().st_mtime >= newest_input:
+                return True, "", False
+        except OSError:
+            pass
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        compiler(),
+        *cxxflags(),
+        "-I",
+        str(INCLUDE_DIR),
+        str(src),
+        "-o",
+        str(exe),
+    ]
+    started = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=ROOT,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "编译超时（>180 秒）", True
+    elapsed = time.perf_counter() - started
+    output = proc.stdout or ""
+    if proc.returncode != 0:
+        header = "编译命令: " + " ".join(shlex.quote(c) for c in cmd)
+        return False, f"{output}{header}", True
+    if not quiet:
+        print(dim(f"已编译 {src.relative_to(ROOT)} ({elapsed:.2f}s)"))
+    return True, output, True
+
+
+def resolve_ids(data: dict, raw_ids: list[str], use_all: bool, default_all: bool = False) -> list[int]:
+    by_id = problems_by_id(data)
+    if use_all or (not raw_ids and default_all):
+        return sorted(by_id)
+    if not raw_ids:
+        return []
+    result: list[int] = []
+    for token in raw_ids:
+        for part in token.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", part)
+            if m:
+                a, b = int(m.group(1)), int(m.group(2))
+                if a > b:
+                    a, b = b, a
+                ids = range(a, b + 1)
+            else:
+                try:
+                    ids = [int(part)]
+                except ValueError:
+                    die(f"无法识别的题号: {part!r}（示例: 1、1,2、1-10）")
+            for qid in ids:
+                if qid not in by_id:
+                    die(f"题号 {qid} 不在 1–500 数据集中")
+                result.append(qid)
+    # 去重并保持顺序
+    seen: set[int] = set()
+    ordered: list[int] = []
+    for qid in result:
+        if qid not in seen:
+            seen.add(qid)
+            ordered.append(qid)
+    return ordered
+
+
+def run_args_for(passthrough: list[str]) -> list[str]:
+    args = list(passthrough)
+    if args and args[0] == "--":
+        args = args[1:]
+    return args
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    data = load_data()
+    by_id = problems_by_id(data)
+    ids = resolve_ids(data, args.ids, False)
+    if not ids:
+        die("请提供题号，例如: ./lc run 1")
+    if len(ids) > 1:
+        # 多题模式：逐题运行，任何一题失败则整体返回非 0
+        worst = 0
+        for qid in ids:
+            print(bold(f"\n=== {qid}. {problem_title(by_id[qid])} ==="))
+            ns = argparse.Namespace(ids=[str(qid)], case=args.case, force=args.force)
+            code = cmd_run(ns)
+            worst = max(worst, code)
+        return worst
+    qid = ids[0]
+    problem = by_id[qid]
+    if not is_cpp_problem(problem):
+        print(yellow(f"{qid}. {problem_title(problem)} 不是 C++ 算法题，无法用 C++ 编译。"))
+        print(f"题面/说明: {problem_link(problem)}")
+        note = problem_dir(problem) / "README.md"
+        if note.exists():
+            print(f"本地说明: {note.relative_to(ROOT)}")
+        return 2
+    ok, output, _ = compile_problem(problem, force=args.force)
+    if not ok:
+        print(red(f"编译失败: {qid}. {problem_title(problem)}"), file=sys.stderr)
+        print(output, file=sys.stderr)
+        return 1
+    exe = exe_path(problem)
+    cmd = [str(exe)]
+    if args.case is not None:
+        cmd += ["--case", str(args.case)]
+    cmd += run_args_for(getattr(args, "passthrough", []))
+    print(dim(f"运行: {problem_title(problem)}  ({source_path(problem).relative_to(ROOT)})"))
+    proc = subprocess.run(cmd, cwd=ROOT)
+    return proc.returncode
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    data = load_data()
+    by_id = problems_by_id(data)
+    ids = resolve_ids(data, args.ids, False)
+    if len(ids) != 1:
+        die("bench 一次只接受一个题号，例如: ./lc bench 1 -n 200")
+    qid = ids[0]
+    problem = by_id[qid]
+    if not is_cpp_problem(problem):
+        print(yellow(f"{qid}. {problem_title(problem)} 不是 C++ 算法题，无法用 C++ 编译。"))
+        return 2
+    if args.iterations < 1:
+        die("-n/--iterations 必须 ≥ 1")
+    if args.warmup is not None and args.warmup < 0:
+        die("--warmup 必须 ≥ 0")
+    ok, output, _ = compile_problem(problem, force=args.force)
+    if not ok:
+        print(red(f"编译失败: {qid}. {problem_title(problem)}"), file=sys.stderr)
+        print(output, file=sys.stderr)
+        return 1
+    cmd = [str(exe_path(problem)), f"--bench={args.iterations}"]
+    if args.warmup is not None:
+        cmd.append(f"--warmup={args.warmup}")
+    cmd += run_args_for(getattr(args, "passthrough", []))
+    return subprocess.run(cmd, cwd=ROOT).returncode
+
+
+def cmd_compile(args: argparse.Namespace) -> int:
+    data = load_data()
+    ids = resolve_ids(data, args.ids, args.all, default_all=True)
+    if not ids:
+        die("请提供题号或 --all")
+    problems = [problems_by_id(data)[qid] for qid in ids]
+    failed: list[int] = []
+    compiled = 0
+    skipped = 0
+    started = time.perf_counter()
+    for i, problem in enumerate(problems, 1):
+        qid = int(problem["id"])
+        ok, output, did_compile = compile_problem(problem, force=args.force, quiet=args.quiet)
+        if ok:
+            compiled += 1
+            skipped += 0 if did_compile else 1
+            if args.quiet and did_compile:
+                print(dim(f"[{i}/{len(problems)}] 编译 {qid}"))
+        else:
+            failed.append(qid)
+            print(red(f"[{i}/{len(problems)}] 失败 {qid}. {problem_title(problem)}"))
+            if output:
+                print(output)
+    elapsed = time.perf_counter() - started
+    if args.quiet:
+        print(
+            f"编译完成: 成功 {compiled}，其中新编译 {compiled - skipped}、已是最新 {skipped}，"
+            f"失败 {len(failed)}，用时 {elapsed:.1f}s"
+        )
+    else:
+        print(
+            f"编译完成: 成功 {compiled}（新编译 {compiled - skipped}，已是最新 {skipped}），"
+            f"失败 {len(failed)}，用时 {elapsed:.1f}s"
+        )
+    return 1 if failed else 0
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    data = load_data()
+    ids = resolve_ids(data, args.ids, args.all, default_all=True)
+    if not ids:
+        die("请提供题号或 --all")
+    by_id = problems_by_id(data)
+    problems = [by_id[qid] for qid in ids]
+    if args.jobs < 1:
+        die("--jobs 必须 ≥ 1")
+
+    def work(problem: dict) -> tuple[int, str, str, str]:
+        qid = int(problem["id"])
+        if not is_cpp_problem(problem):
+            return qid, "skip", "非 C++ 算法题", ""
+        src = source_path(problem)
+        if not src.exists():
+            return qid, "error", "源文件不存在", ""
+        try:
+            source_text = src.read_text(encoding="utf-8")
+        except OSError:
+            source_text = ""
+        manual_only = (
+            "suite.add_manual(" in source_text
+            and "suite.add(" not in source_text
+            and "suite.add_custom(" not in source_text
+        )
+        exe = exe_path(problem)
+        if not exe.exists() or HEADER.exists() and (
+            max(src.stat().st_mtime, HEADER.stat().st_mtime) > exe.stat().st_mtime
+        ):
+            ok, output, _ = compile_problem(problem, force=False, quiet=True)
+            if not ok:
+                return qid, "compile_error", output, ""
+        try:
+            proc = subprocess.run(
+                [str(exe)] + run_args_for(getattr(args, "passthrough", [])),
+                cwd=ROOT,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=args.timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return qid, "timeout", f"运行超过 {args.timeout}s", ""
+        if proc.returncode == 0:
+            return qid, ("manual" if manual_only else "pass"), "", proc.stdout
+        return qid, "fail", f"退出码 {proc.returncode}", proc.stdout
+
+    status_label = {
+        "pass": green("通过"),
+        "manual": yellow("手动核对"),
+        "fail": red("失败"),
+        "compile_error": red("编译错误"),
+        "timeout": red("超时"),
+        "error": red("错误"),
+        "skip": yellow("跳过"),
+    }
+    results: dict[int, tuple[str, str, str, str]] = {}
+    started = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = {pool.submit(work, p): p for p in problems}
+        for future in as_completed(futures):
+            qid, status, detail, stdout = future.result()
+            results[qid] = (status, detail, stdout, "")
+            if args.verbose or status in ("fail", "compile_error", "timeout", "error"):
+                title = problem_title(by_id[qid])
+                print(f"[{qid}] {title}: {status_label.get(status, status)}")
+                if detail:
+                    print(dim("  " + detail.replace("\n", "\n  ")))
+                if args.verbose and stdout and status != "pass":
+                    print(dim("  " + stdout.strip().split("\n")[-1]))
+    # 汇总
+    counts: dict[str, int] = {}
+    for status, _, _, _ in results.values():
+        counts[status] = counts.get(status, 0) + 1
+    elapsed = time.perf_counter() - started
+    if args.output:
+        raw_out = Path(args.output).expanduser()
+        out_path = raw_out if raw_out.is_absolute() else ROOT / raw_out
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8") as f:
+            json.dump(
+                [
+                    {"id": qid, "status": s, "detail": d}
+                    for qid, (s, d, _, _) in sorted(results.items())
+                ],
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+        try:
+            shown = out_path.relative_to(ROOT)
+        except ValueError:
+            shown = out_path
+        print(f"详细状态已写入: {shown}")
+    print(
+        f"共 {len(problems)} 题：自动通过 {counts.get('pass', 0)}，"
+        f"手动核对 {counts.get('manual', 0)}（未自动校验），"
+        f"失败 {counts.get('fail', 0)}，编译错误 {counts.get('compile_error', 0)}，"
+        f"超时 {counts.get('timeout', 0)}，错误 {counts.get('error', 0)}，"
+        f"跳过 {counts.get('skip', 0)}，用时 {elapsed:.1f}s"
+    )
+    bad = sum(counts.get(k, 0) for k in ("fail", "compile_error", "timeout", "error"))
+    return 1 if bad else 0
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    """并行编译多题；默认编译全部 C++ 题。"""
+    data = load_data()
+    ids = resolve_ids(data, args.ids, args.all, default_all=True)
+    if not ids:
+        die("请提供题号或 --all")
+    by_id = problems_by_id(data)
+    problems = [by_id[qid] for qid in ids if is_cpp_problem(by_id[qid])]
+    skipped_non_cpp = len(ids) - len(problems)
+    if args.jobs < 1:
+        die("--jobs 必须 ≥ 1")
+    if not problems:
+        print("所选题目都不是 C++ 算法题，没有可编译内容。")
+        return 2
+    started = time.perf_counter()
+    failures: list[tuple[int, str]] = []
+    fresh = 0
+    up_to_date = 0
+
+    def work(problem: dict) -> tuple[int, bool, str, bool]:
+        ok, output, did_compile = compile_problem(problem, force=args.force, quiet=True)
+        return int(problem["id"]), ok, output, did_compile
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = {pool.submit(work, p): p for p in problems}
+        done = 0
+        for future in as_completed(futures):
+            qid, ok, output, did_compile = future.result()
+            done += 1
+            if ok:
+                if did_compile:
+                    fresh += 1
+                else:
+                    up_to_date += 1
+                if not args.quiet:
+                    state = "已编译" if did_compile else "已是最新"
+                    print(dim(f"[{done}/{len(problems)}] {qid} {state}"))
+            else:
+                failures.append((qid, output))
+                print(red(f"[{done}/{len(problems)}] 编译失败 {qid}. {problem_title(by_id[qid])}"))
+                if output:
+                    print(output)
+    elapsed = time.perf_counter() - started
+    summary = (
+        f"编译结束: 成功 {fresh + up_to_date}（新编译 {fresh}，已是最新 {up_to_date}），"
+        f"失败 {len(failures)}"
+    )
+    if skipped_non_cpp:
+        summary += f"，忽略非 C++ 题 {skipped_non_cpp}"
+    summary += f"，并行度 {args.jobs}，用时 {elapsed:.1f}s"
+    print(summary)
+    return 1 if failures else 0
+
+
+# ---------------------------------------------------------------------------
+# 信息展示
+# ---------------------------------------------------------------------------
+
+def cmd_list(args: argparse.Namespace) -> int:
+    data = load_data()
+    rows = sorted(data["problems"], key=lambda p: int(p["id"]))
+    diff_filter = args.difficulty.lower() if args.difficulty else None
+    tag_filter = args.tag.lower() if args.tag else None
+    search = args.search.lower() if args.search else None
+    out = []
+    for p in rows:
+        if diff_filter and str(p.get("difficulty", "")).lower() != diff_filter:
+            continue
+        if tag_filter:
+            hay = " ".join(
+                " ".join(
+                    str(v)
+                    for v in (
+                        t.get("slug"),
+                        t.get("name"),
+                        t.get("nameZh"),
+                    )
+                    if v
+                )
+                if isinstance(t, dict)
+                else str(t)
+                for t in (p.get("topics") or [])
+            ).lower()
+            if tag_filter not in hay:
+                continue
+        if search:
+            hay = " ".join(
+                str(p.get(k) or "") for k in ("title", "titleZh", "slug", "id")
+            ).lower()
+            if search not in hay:
+                continue
+        status = mark_status(p)
+        if args.todo and status not in ("未动", "缺失"):
+            continue
+        if args.done and status != "已编辑":
+            continue
+        out.append((p, status))
+    if args.json:
+        print(json.dumps(
+            [
+                {
+                    "id": p["id"], "title": p.get("title"), "titleZh": p.get("titleZh"),
+                    "difficulty": p.get("difficulty"), "tags": p.get("topics"),
+                    "status": status, "path": str(problem_dir(p) / "solution.cpp"),
+                    "cxx": is_cpp_problem(p),
+                }
+                for p, status in out
+            ],
+            ensure_ascii=False,
+            indent=2,
+        ))
+        return 0
+    if args.limit is not None:
+        out = out[: max(0, args.limit)]
+    if not out:
+        print("没有符合条件的题目。")
+        return 0
+    print(bold(f"{'题号':>4}  {'状态':<5} {'难度':<3}  标题"))
+    print(dim("-" * 84))
+    for p, status in out:
+        diff = DIFF_ZH.get(str(p.get("difficulty")), str(p.get("difficulty") or "?"))
+        stat_text = {
+            "非C++": yellow("非C++"),
+            "未动": dim("未动"),
+            "已编辑": green("已编辑"),
+            "缺失": red("缺失"),
+        }.get(status, status)
+        title = p.get("titleZh") or p.get("title") or "?"
+        en = p.get("title") or ""
+        label = title if not en or title == en else f"{title}  {dim(en)}"
+        print(f"{int(p['id']):>4}  {stat_text:<8} {diff:<3}  {label}")
+    print(dim("-" * 84))
+    print(f"共 {len(out)} 题。状态“已编辑”表示文件中不再包含 TODO(leetcode) 模板标记。")
+    return 0
+
+
+def find_examples_from_content(problem: dict) -> list[dict]:
+    examples = problem.get("examples")
+    if isinstance(examples, list) and examples:
+        return examples
+    return []
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    data = load_data()
+    by_id = problems_by_id(data)
+    try:
+        qid = int(args.id)
+    except ValueError:
+        die("题号必须是整数")
+    if qid not in by_id:
+        die(f"题号 {qid} 不在 1–500 数据集中")
+    p = by_id[qid]
+    diff = DIFF_ZH.get(str(p.get("difficulty")), str(p.get("difficulty") or "?"))
+    kind = "C++ 算法题" if is_cpp_problem(p) else "数据库/Shell（无 C++ 模板）"
+    print(bold(f"{qid}. {problem_title(p)}"))
+    print(f"难度: {diff}    类型: {kind}" + ("    会员题（本地可能无题面）" if p.get("paidOnly") else ""))
+    if problem_tags(p):
+        print(f"标签: {problem_tags(p)}")
+    print(f"链接: {problem_link(p)}")
+    if is_cpp_problem(p):
+        path = source_path(p)
+        print(f"文件: {path.relative_to(ROOT)}")
+        print(f"状态: {mark_status(p)}")
+    else:
+        note = problem_dir(p) / "README.md"
+        if note.exists():
+            print(f"说明: {note.relative_to(ROOT)}")
+    snippet = p.get("cppSnippet")
+    if snippet:
+        cleaned = strip_cpp_comments(snippet)
+        # 只展示 class 定义部分
+        m = re.search(r"(class\s+\w+.*)", cleaned, flags=re.S)
+        if m:
+            print("\n" + bold("LeetCode 提供的 C++ 签名:") + "\n" + m.group(1).strip())
+    examples = find_examples_from_content(p)
+    if examples:
+        print("\n" + bold("本地样例:"))
+        for line in format_examples(p, limit=args.examples):
+            print(line)
+    if args.statement:
+        raw = p.get("contentZhHtml") or p.get("contentHtml") or ""
+        text = html_to_text(raw)
+        if text:
+            print("\n" + bold("题面:") + "\n" + text)
+        else:
+            print("\n" + yellow("本地没有该题题面（通常因为它是会员题），请打开上面的链接查看。"))
+    elif args.statement is None:
+        raw = p.get("contentZhHtml") or p.get("contentHtml") or ""
+        if not raw and p.get("paidOnly"):
+            print("\n" + yellow("会员题：本地没有完整题面，请打开链接查看。"))
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    data = load_data()
+    rows = data["problems"]
+    cpp = [p for p in rows if is_cpp_problem(p)]
+    noncpp = [p for p in rows if not is_cpp_problem(p)]
+    counts = {k: 0 for k in DIFF_ZH}
+    for p in rows:
+        d = str(p.get("difficulty"))
+        counts[d] = counts.get(d, 0) + 1
+    cpp_counts = {k: 0 for k in DIFF_ZH}
+    for p in cpp:
+        d = str(p.get("difficulty"))
+        cpp_counts[d] = cpp_counts.get(d, 0) + 1
+    status_counts: dict[str, int] = {}
+    for p in cpp:
+        s = mark_status(p)
+        status_counts[s] = status_counts.get(s, 0) + 1
+    raw_examples = sum(1 for p in rows if p.get("examples"))
+    auto_suites = 0
+    manual_cases = 0
+    test_cases = 0
+    for p in cpp:
+        path = source_path(p)
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "lc::TestSuite" in text:
+            auto_suites += 1
+        test_cases += len(re.findall(r"suite\.add(?:_custom|_manual)?\(", text))
+        manual_cases += len(re.findall(r"suite\.add_manual\(", text))
+    print(bold("题库概览"))
+    print(f"  题目总数: {len(rows)}")
+    print(f"  C++ 模板: {len(cpp)}    非 C++（数据库/Shell）: {len(noncpp)}")
+    print(f"  难度（全部）: 简单 {counts.get('Easy', 0)}，中等 {counts.get('Medium', 0)}，困难 {counts.get('Hard', 0)}")
+    print(f"  难度（C++）: 简单 {cpp_counts.get('Easy', 0)}，中等 {cpp_counts.get('Medium', 0)}，困难 {cpp_counts.get('Hard', 0)}")
+    paid = sum(1 for p in rows if p.get("paidOnly"))
+    print(f"  会员题: {paid}（题面可能缺失，但 C++ 模板仍会生成）")
+    print(f"  已带本地样例解析: {raw_examples} 题")
+    print(f"  测试套件: {auto_suites} 个，测试用例 {test_cases} 个（其中手动核对 {manual_cases} 个）")
+    print(f"  模板状态: 未动 {status_counts.get('未动', 0)}，已编辑 {status_counts.get('已编辑', 0)}，缺失 {status_counts.get('缺失', 0)}")
+    return 0
+
+
+def cmd_path(args: argparse.Namespace) -> int:
+    data = load_data()
+    by_id = problems_by_id(data)
+    try:
+        qid = int(args.id)
+    except ValueError:
+        die("题号必须是整数")
+    if qid not in by_id:
+        die(f"题号 {qid} 不在 1–500 数据集中")
+    p = by_id[qid]
+    if not is_cpp_problem(p):
+        print(problem_dir(p) / "README.md")
+    else:
+        print(source_path(p))
+    return 0
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    target = BUILD_DIR.resolve()
+    expected_parent = ROOT.resolve()
+    if target.parent != expected_parent or target.name != "build":
+        die(f"拒绝清理意外路径: {target}")
+    if target.exists():
+        shutil.rmtree(target)
+        print(f"已删除 {target.relative_to(ROOT)}/")
+    else:
+        print("build/ 不存在，无需清理。")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    print(bold("环境检查"))
+    print(f"  项目目录: {ROOT}")
+    print(f"  Python: {sys.version.split()[0]}  ({sys.executable})")
+    cxx = os.environ.get("CXX") or "g++"
+    found = shutil.which(cxx)
+    print(f"  编译器: {cxx} -> {found or '未找到'}")
+    if found:
+        try:
+            ver = subprocess.run([cxx, "--version"], text=True, capture_output=True, timeout=10)
+            print("  版本: " + (ver.stdout.splitlines()[0] if ver.stdout else "未知"))
+        except Exception as exc:  # noqa: BLE001
+            print(f"  版本获取失败: {exc}")
+    print(f"  编译参数: {' '.join(cxxflags())}（可用 LC_CXXFLAGS 覆盖）")
+    print(f"  头文件: {'存在' if HEADER.exists() else '缺失'} ({HEADER.relative_to(ROOT)})")
+    print(f"  数据文件: {'存在' if DATA_FILE.exists() else '缺失'} ({DATA_FILE.relative_to(ROOT)})")
+    if DATA_FILE.exists():
+        try:
+            data = load_data()
+            print(f"  题目数量: {len(data['problems'])}")
+        except SystemExit:
+            pass
+    db_path = ROOT / "compile_commands.json"
+    if db_path.exists():
+        try:
+            with db_path.open(encoding="utf-8") as f:
+                db_entries = json.load(f)
+            db_text = f"存在（{len(db_entries)} 条）"
+        except (OSError, json.JSONDecodeError) as exc:
+            db_text = f"存在但无法解析: {exc}"
+    else:
+        db_text = "缺失"
+    print(f"  clangd 数据库: {db_text} ({db_path.relative_to(ROOT)})")
+    print(f"  生成数据库命令: ./lc compdb")
+    clangd_path = shutil.which("clangd")
+    print(f"  clangd 可执行文件: {clangd_path or '未在 PATH 中找到（VSCode 扩展通常自带，不影响使用）'}")
+    return 0
+
+
+def cmd_compdb(args: argparse.Namespace) -> int:
+    """重新生成 clangd 使用的 compile_commands.json。"""
+    script = ROOT / "scripts" / "generate_compile_commands.py"
+    if not script.exists():
+        die(f"找不到生成脚本: {script.relative_to(ROOT)}")
+    cmd = [sys.executable, str(script)]
+    if getattr(args, "compiler", None):
+        cmd += ["--compiler", args.compiler]
+    if getattr(args, "cxxflags", None):
+        cmd += ["--cxxflags", args.cxxflags]
+    return subprocess.run(cmd, cwd=ROOT).returncode
+
+
+def cmd_bench_help(args: argparse.Namespace) -> int:  # pragma: no cover - 占位
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="./lc",
+        description="LeetCode 前 500 题本地 C++ 刷题工具：编辑模板 → 编译运行 → 样例评测 → 用时/内存分析。",
+        epilog=(
+            "常用示例:\n"
+            "  ./lc list --difficulty easy    列出简单题\n"
+            "  ./lc show 1 --statement        查看题目与题面\n"
+            "  ./lc run 1                     编译并运行样例\n"
+            "  ./lc bench 1 -n 500            重复 500 次并统计用时与内存\n"
+            "  ./lc build --all -j 8          全量编译 483 个 C++ 模板\n"
+            "  ./lc test --all -j 8           全量运行自动样例（未实现的模板会失败）\n"
+            "  ./lc compdb                    重新生成 clangd 使用的 compile_commands.json\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version="lc 1.0")
+    sub = parser.add_subparsers(dest="command", metavar="命令")
+
+    p_list = sub.add_parser("list", help="列出题目及模板状态")
+    p_list.add_argument("--difficulty", "-d", choices=["easy", "medium", "hard"], help="按难度筛选")
+    p_list.add_argument("--tag", "-t", help="按标签筛选（英文 slug 或名称，如 array/tree）")
+    p_list.add_argument("--search", "-s", help="按题号/中英文标题搜索")
+    p_list.add_argument("--todo", action="store_true", help="只显示尚未编辑的模板")
+    p_list.add_argument("--done", action="store_true", help="只显示已经编辑过的模板")
+    p_list.add_argument("--limit", "-n", type=int, help="最多显示多少行")
+    p_list.add_argument("--json", action="store_true", help="输出 JSON")
+    p_list.set_defaults(func=cmd_list)
+
+    p_show = sub.add_parser("show", help="查看题目信息、签名与样例")
+    p_show.add_argument("id", help="题号")
+    p_show.add_argument("--statement", action="store_true", help="显示完整本地题面")
+    p_show.add_argument("--examples", type=int, default=None, help="最多显示多少组样例")
+    p_show.set_defaults(func=cmd_show)
+
+    p_run = sub.add_parser("run", help="编译并运行样例测试")
+    p_run.add_argument("ids", nargs="+", help="题号（支持 1、1,2、1-10）")
+    p_run.add_argument("--case", type=int, help="只运行第 N 个样例（1 起始）")
+    p_run.add_argument("--force", action="store_true", help="强制重新编译")
+    p_run.set_defaults(func=cmd_run)
+
+    p_bench = sub.add_parser("bench", help="多次运行并统计执行用时/内存")
+    p_bench.add_argument("ids", nargs="+", help="题号")
+    p_bench.add_argument("-n", "--iterations", type=int, default=100, help="每个样例重复次数（默认 100）")
+    p_bench.add_argument("--warmup", type=int, help="预热次数（默认 min(10, max(1, N/10))）")
+    p_bench.add_argument("--force", action="store_true", help="强制重新编译")
+    p_bench.set_defaults(func=cmd_bench)
+
+    p_compile = sub.add_parser("compile", help="仅编译题目")
+    p_compile.add_argument("ids", nargs="*", help="题号；省略时需配合 --all")
+    p_compile.add_argument("--all", action="store_true", help="编译全部 C++ 题")
+    p_compile.add_argument("--force", action="store_true", help="忽略缓存强制重新编译")
+    p_compile.add_argument("--quiet", "-q", action="store_true", help="仅显示摘要")
+    p_compile.set_defaults(func=cmd_compile)
+
+    p_test = sub.add_parser("test", help="批量运行样例测试（等价于逐题 run）")
+    p_test.add_argument("ids", nargs="*", help="题号；省略时需配合 --all")
+    p_test.add_argument("--all", action="store_true", help="测试全部 C++ 题")
+    p_test.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 1),
+                        help="并行任务数")
+    p_test.add_argument("--timeout", type=int, default=30, help="单题超时秒数（默认 30）")
+    p_test.add_argument("--verbose", "-v", action="store_true", help="显示每题结果")
+    p_test.add_argument("--output", "-o", help="把逐题状态写入 JSON 文件")
+    p_test.set_defaults(func=cmd_test)
+
+    p_build = sub.add_parser("build", help="编译多题（默认全部 C++ 题）")
+    p_build.add_argument("ids", nargs="*", help="题号")
+    p_build.add_argument("--all", action="store_true", help="编译全部")
+    p_build.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 1),
+                         help="并行任务数")
+    p_build.add_argument("--force", action="store_true", help="强制重新编译")
+    p_build.add_argument("--quiet", "-q", action="store_true", help="仅显示摘要")
+    p_build.set_defaults(func=cmd_build)
+
+    p_stats = sub.add_parser("stats", help="显示题库和模板统计")
+    p_stats.set_defaults(func=cmd_stats)
+
+    p_path = sub.add_parser("path", help="打印题目文件路径")
+    p_path.add_argument("id", help="题号")
+    p_path.set_defaults(func=cmd_path)
+
+    p_clean = sub.add_parser("clean", help="删除 build/ 编译产物")
+    p_clean.set_defaults(func=cmd_clean)
+
+    p_doctor = sub.add_parser("doctor", help="检查编译环境与数据")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_compdb = sub.add_parser(
+        "compdb",
+        aliases=["compile-db"],
+        help="重新生成 clangd 使用的 compile_commands.json",
+    )
+    p_compdb.add_argument("--compiler", help="编译器路径（默认环境变量 CXX 或 g++）")
+    p_compdb.add_argument("--cxxflags", help='编译参数（默认环境变量 LC_CXXFLAGS 或 "-std=c++17 -O2"）')
+    p_compdb.set_defaults(func=cmd_compdb)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        parser.print_help()
+        print()
+        try:
+            data = load_data(required=False)
+            if data.get("problems"):
+                total = len(data["problems"])
+                cpp = sum(1 for p in data["problems"] if is_cpp_problem(p))
+                print(f"当前题库: {total} 题，其中 {cpp} 题有 C++ 模板。先试试: ./lc list --limit 10")
+        except SystemExit:
+            pass
+        return 0
+    if getattr(args, "jobs", None) is not None and args.jobs < 1:
+        die("--jobs 必须 ≥ 1")
+    if args.command == "run" and getattr(args, "case", None) is not None and args.case < 1:
+        die("--case 必须 ≥ 1")
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\n已中断。", file=sys.stderr)
+        sys.exit(130)
