@@ -14,8 +14,26 @@ using namespace std;
 class Solution {
 public:
     int lengthOfLongestSubstring(string s) {
-        // TODO(leetcode): 在这里写你的解法
-        return 0;
+        int start = 0;
+        int end = 0;
+        int maxdelta = 0;
+        unordered_map<char, int> map;
+        for (int i = 0; i < s.size(); i++) {
+            char ch = s.at(i);
+            for (int j = start; j < end; j++) {
+                if (ch == s.at(j)) {
+                    start = j + 1;
+                }
+            }
+
+            int delta = end - start + 1;
+            if (delta > maxdelta) {
+                maxdelta = delta;
+            }
+            end++;
+        }
+
+        return maxdelta;
     }
 };
 

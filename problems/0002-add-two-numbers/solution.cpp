@@ -9,13 +9,39 @@
 // 在下面的 class 中实现你的解法；文件末尾的测试入口通常无需修改。
 // ============================================================
 #include "../../include/lc.hpp"
+#include <cstddef>
 
 using namespace std;
 class Solution {
 public:
     ListNode* addTwoNumbers(ListNode* l1, ListNode* l2) {
-        // TODO(leetcode): 在这里写你的解法
-        return nullptr;
+        int shiwei = 0;
+        ListNode* resultHead = nullptr;
+        ListNode* resultTail = nullptr;
+        while (l1 || l2) {
+            int result = (l1 ? l1->val : 0) + (l2 ? l2->val : 0) + shiwei;
+            int gewei = result % 10;
+            shiwei = result / 10;
+
+            ListNode* resultNode = new ListNode(gewei);
+            if (resultTail) {
+                resultTail->next = resultNode;
+                resultTail = resultNode;
+            }
+            else {
+                resultHead = resultNode;
+                resultTail = resultNode;
+            }
+
+            if (l1) l1 = l1->next;
+            if (l2) l2 = l2->next;
+        }
+
+        if (shiwei > 0) {
+            resultTail->next = new ListNode(shiwei);
+        }
+
+        return resultHead;
     }
 };
 
