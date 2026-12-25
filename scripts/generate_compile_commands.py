@@ -3,11 +3,15 @@
 
 用法：
     python3 scripts/generate_compile_commands.py
+    python3 scripts/generate_compile_commands.py --debug
     ./lc compdb
+    ./lc compdb --debug
 
 环境变量：
     CXX           编译器（默认 g++）
     LC_CXXFLAGS   编译参数（默认 "-std=c++17 -O2"）
+    LC_DEBUG_CXXFLAGS  --debug 时的编译参数
+                       （默认 "-std=c++17 -O0 -g -fno-omit-frame-pointer"）
 
 生成的是 JSON Compilation Database 标准格式；clangd/VSCode clangd 插件会从
 工作区根目录自动读取。文件路径采用绝对路径，工作区移动后请重新生成。
@@ -27,6 +31,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA = ROOT / "data" / "problems.json"
 DEFAULT_OUTPUT = ROOT / "compile_commands.json"
 DEFAULT_FLAGS = "-std=c++17 -O2"
+# 与 scripts/debug_build.py 使用的调试参数保持一致
+DEFAULT_DEBUG_FLAGS = "-std=c++17 -O0 -g -fno-omit-frame-pointer"
 
 
 def _compiler_path() -> str:
@@ -35,8 +41,13 @@ def _compiler_path() -> str:
     return str(Path(found).resolve()) if found else name
 
 
-def _flag_list(cxxflags: str | None = None) -> list[str]:
-    raw = cxxflags if cxxflags is not None else os.environ.get("LC_CXXFLAGS", DEFAULT_FLAGS)
+def _flag_list(cxxflags: str | None = None, debug: bool = False) -> list[str]:
+    if debug:
+        raw = os.environ.get("LC_DEBUG_CXXFLAGS", DEFAULT_DEBUG_FLAGS)
+    elif cxxflags is not None:
+        raw = cxxflags
+    else:
+        raw = os.environ.get("LC_CXXFLAGS", DEFAULT_FLAGS)
     flags = shlex.split(raw)
     return flags or []
 
@@ -106,7 +117,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data", default=str(DEFAULT_DATA), help="数据文件（默认 data/problems.json）")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="输出路径（默认 compile_commands.json）")
     parser.add_argument("--compiler", help="编译器路径（默认为环境变量 CXX 或 g++）")
-    parser.add_argument("--cxxflags", help='编译参数（默认环境变量 LC_CXXFLAGS 或 "-std=c++17 -O2"）')
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--debug",
+        action="store_true",
+        help='生成 Debug 模式参数（默认 "-O0 -g -fno-omit-frame-pointer"，可用 LC_DEBUG_CXXFLAGS 覆盖）',
+    )
+    mode_group.add_argument("--cxxflags", help='自定义编译参数（默认环境变量 LC_CXXFLAGS 或 "-std=c++17 -O2"）')
     parser.add_argument("--quiet", action="store_true", help="只输出摘要")
     args = parser.parse_args(argv)
 
@@ -125,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"错误: {data_path} 缺少 problems 数组", file=sys.stderr)
         return 1
 
-    flags = _flag_list(args.cxxflags)
+    flags = _flag_list(args.cxxflags, debug=args.debug)
     try:
         target, count, missing = write_compile_commands(
             root=ROOT,
@@ -145,7 +162,11 @@ def main(argv: list[str] | None = None) -> int:
     compiler = args.compiler or _compiler_path()
     print(f"已生成 {shown}: {count} 个 C++ 编译单元")
     print(f"  编译器: {compiler}")
+    print(f"  模式: {'Debug' if args.debug else '默认'}")
     print(f"  参数: {' '.join(flags)} + -I include")
+    if args.debug:
+        print("  提示: 需要恢复默认（-O2）数据库时运行 ./lc compdb；"
+              "想同时保留两份可用 -o 指定另一路径。")
     if missing:
         print(f"  警告: {len(missing)} 个模板文件缺失: {missing[:10]}"
               + (" ..." if len(missing) > 10 else ""), file=sys.stderr)

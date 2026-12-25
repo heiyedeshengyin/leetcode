@@ -136,6 +136,8 @@ clangd --check=problems/0430-flatten-a-multilevel-doubly-linked-list/solution.cp
 - clangd 18.1.3 日志确认 `Loaded compilation database from .../compile_commands.json`；题 1、116、430 三个不同复杂度的模板均为 **All checks completed, 0 errors**，退出码 0。
 - `./lc compdb`、`make compdb` 均可重新生成；`python3 scripts/generate.py` 在生成结束后自动刷新该文件。
 - `./lc doctor` 会显示数据库条目数、clangd 可执行文件位置。
+- `./lc compdb --debug`：生成 483 条，参数为 `-std=c++17 -O0 -g -fno-omit-frame-pointer -I include`，无 `-O2`；clangd 仍能加载并报告 0 errors；之后执行 `./lc compdb` 可恢复默认 `-O2` 数据库（sha256 与修改前一致）。
+- `./lc compdb --debug -o /tmp/compile_commands.debug.json`：可另存 Debug 版而不覆盖根目录默认库；`--debug` 与 `--cxxflags` 同时使用会以参数错误退出（退出码 2）。
 
 ### 4.6 F5 调试链路验证
 
@@ -152,6 +154,7 @@ gdb -q -batch -ex 'break Solution::twoSum' -ex 'run' -ex 'bt 3' -ex 'info args' 
 - 调试编译参数为 `-std=c++17 -O0 -g -fno-omit-frame-pointer -I include`；调试文件与 `-O2` 的 `lc` 构建分离。
 - gdb 在 `Solution::twoSum` 的源码第 17 行命中断点，`bt` 显示 `main → lambda → lc::timed → Solution::twoSum`，`info args` 能读到 `nums = {2,7,11,15}`、`target = 9`，说明调试符号和源码行映射正常。
 - 未在图形界面中自动点击 F5（终端环境无法驱动 VS Code UI）；验证的是 F5 实际依赖的编译任务、路径解析和 gdb 启动/断点链路。
+- 新增 `./lc vscode`：删除 `.vscode/launch.json`、`.vscode/tasks.json` 后可从零生成，生成结果与仓库内文件逐字节一致；修改其中一个文件后默认命令会跳过并提示，`--force` 可恢复到生成版本；`.vscode/settings.json` 内容保持不变。`make vscode` 复用同一命令。
 
 ## 5. 验证的边界
 
@@ -173,7 +176,11 @@ python3 scripts/generate.py --force
 
 # clangd 编译数据库（生成后自动更新，也可单独重建）
 ./lc compdb
+./lc compdb --debug -o /tmp/compile_commands.debug.json
 clangd --check=problems/0001-two-sum/solution.cpp
+
+# 生成/刷新 VS Code F5 调试配置
+./lc vscode
 
 # 空模板运行（预期：自动通过 0，手动核对 96，失败 387，跳过 17）
 ./lc test --all -j 8 --timeout 20

@@ -4,7 +4,7 @@ ID ?= 1
 N ?= 100
 IDS ?=
 
-.PHONY: help list show run bench compile build test compdb stats clean doctor
+.PHONY: help list show run bench compile build test compdb vscode stats clean doctor
 
 help:
 	@echo "LeetCode 前 500 题 C++ 刷题工程"
@@ -17,6 +17,7 @@ help:
 	@echo "  make build JOBS=8         并行编译全部 C++ 模板"
 	@echo "  make test IDS=\"1 2 3\"     批量运行（默认全部，未完成的模板会失败）"
 	@echo "  make compdb               生成 clangd 使用的 compile_commands.json"
+	@echo "  make vscode               生成 VS Code 的 launch.json 与 tasks.json"
 	@echo "  make clean                清理 build/ 产物"
 	@echo ""
 	@echo "更完整的命令请直接运行 ./lc --help。"
@@ -44,6 +45,9 @@ test:
 
 compdb:
 	@./lc compdb
+
+vscode:
+	@./lc vscode
 
 stats:
 	@./lc stats

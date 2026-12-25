@@ -48,8 +48,8 @@ $EDITOR problems/0001-two-sum/solution.cpp
 ├── README.md                  # 本文件
 ├── compile_commands.json      # clangd 编译数据库（483 个 C++ 文件）
 ├── .vscode/
-│   ├── launch.json            # F5 调试配置（gdb / cppdbg）
-│   └── tasks.json             # F5 前编译当前题目的调试版本
+│   ├── launch.json            # F5 调试配置（gdb / cppdbg，./lc vscode 生成）
+│   └── tasks.json             # F5 前编译当前题目的调试版本（同上）
 ├── include/
 │   └── lc.hpp                 # header-only 评测/序列化/计时/内存框架
 ├── problems/
@@ -244,12 +244,17 @@ LC_CXXFLAGS="-std=c++17 -O1 -g -fsanitize=address,undefined" ./lc run 1
 数据库只影响编辑器体验，**不参与** `./lc run`/`build` 的实际编译；实际编译仍由 `lc` 调用 g++。生成或更新数据库：
 
 ```bash
-./lc compdb                              # 或 make compdb
+./lc compdb                              # 默认优化版（-O2）；或 make compdb
+./lc compdb --debug                       # Debug 版（-O0 -g -fno-omit-frame-pointer）
+./lc compdb --debug -o compile_commands.debug.json   # 另存一份 Debug 版
 ./lc compdb --compiler clang++ --cxxflags "-std=c++20 -O2"
 CXX=clang++ LC_CXXFLAGS="-std=c++20 -O2" ./lc compdb
 ```
 
-- 默认编译器为环境变量 `CXX` 或 `g++`，默认参数为 `LC_CXXFLAGS` 或 `-std=c++17 -O2`；生成时还会追加 `-I <项目>/include`。
+- `--debug` 是一个参数预设：使用 `LC_DEBUG_CXXFLAGS`（默认 `-std=c++17 -O0 -g -fno-omit-frame-pointer`），与 F5 调试编译的参数一致。默认仍生成优化版（`LC_CXXFLAGS` 或 `-std=c++17 -O2`）。
+- `--debug` 默认写入根目录 `compile_commands.json`（即 clangd 当前读取的文件），会覆盖优化版；恢复优化版执行 `./lc compdb`。想同时保留两份，用 `-o/--output` 指定另一个路径；clangd 默认只自动读取根目录的 `compile_commands.json`，另存的文件需要自行指定/切换。
+- `--debug` 与 `--cxxflags` 互斥；`--cxxflags` 用于完全自定义参数。
+- 默认编译器为环境变量 `CXX` 或 `g++`；生成时还会追加 `-I <项目>/include`。
 - `compile_commands.json` 里的路径是**绝对路径**；移动工作区、重命名目录后需要重新运行 `./lc compdb`。
 - `python3 scripts/generate.py` 在生成结束时也会自动刷新该文件；即使只生成单个题，数据库仍覆盖全部 C++ 题。
 - 如 clangd 找不到 C++ 标准库头文件，可让 clangd 查询系统 g++：在 clangd 启动参数中加入 `--query-driver=/usr/bin/g++*`（或实际 g++ 路径）。本机 clangd 18.1.3 直接读取数据库即可正常解析，无需额外设置。
@@ -259,7 +264,13 @@ CXX=clang++ LC_CXXFLAGS="-std=c++20 -O2" ./lc compdb
 
 ### 4.7 VS Code 按 F5 调试（gdb）
 
-`.vscode/launch.json` + `.vscode/tasks.json` 已经配置好“一键调试当前题目”：
+`.vscode/launch.json` + `.vscode/tasks.json` 已经配置好“一键调试当前题目”，它们由 `./lc vscode` 生成；需要重新创建或更新配置时执行：
+
+```bash
+./lc vscode            # 生成缺失文件；已存在且内容不同时跳过，避免覆盖你的自定义
+./lc vscode --force    # 强制用生成内容覆盖这两个文件（不会改动 settings.json）
+```
+
 
 1. 打开要调试的题目文件，例如 `problems/0001-two-sum/solution.cpp`；
 2. 在代码行号左侧点击设置断点（可选，不设断点则直接运行到程序结束）；
@@ -277,6 +288,7 @@ F5 会自动执行以下流程：
 - VS Code 的 **C/C++ 扩展**（`ms-vscode.cpptools`，提供 `cppdbg` 调试器）和 `gdb`；`clangd` 负责代码补全/跳转，**不负责调试**，两者可以共存。若同时装了 C/C++ 扩展，建议关闭其 IntelliSense，只用它做调试。
 - 用 VS Code 打开**项目根目录**，并让当前活动编辑器是某个 `problems/<题目>/solution.cpp`；在其他文件上按 F5 会提示“F5 调试只支持 problems/<题号-slug>/solution.cpp”。
 - 当前 `launch.json` 的 `miDebuggerPath` 是 `/usr/bin/gdb`；如果 gdb 在其他位置，修改该项即可。
+- 如果你手动修改过 `launch.json`（例如调整个性化 `args`），`./lc vscode` 默认会跳过它，不会覆盖；确实要恢复生成模板时再用 `--force`。`.vscode/settings.json` 始终不会被该命令修改。
 
 其他细节：
 
@@ -445,7 +457,8 @@ python3 scripts/generate.py --force          # 重新生成并覆盖；会丢弃
 | `./lc build [ids...] [--all] [-j N]` | 并行编译；默认全部 C++ 题；`-j` 默认 min(8, CPU) |
 | `./lc test [ids...] [--all] [-j N] [--timeout S] [-v] [-o FILE]` | 批量运行样例测试；默认全部；自动判题分“自动通过/失败”，手动核对文件单列 |
 | `./lc stats` | 题库覆盖、难度、测试套件、模板完成情况 |
-| `./lc compdb` | 重新生成 clangd 使用的 `compile_commands.json`；可用 `--compiler`、`--cxxflags` |
+| `./lc compdb` | 重新生成 clangd 使用的 `compile_commands.json`；可用 `--debug`、`-o/--output`、`--compiler`、`--cxxflags` |
+| `./lc vscode` | 生成/更新 `.vscode/launch.json` 与 `.vscode/tasks.json`（F5 调试）；可用 `--force` |
 | `./lc clean` | 删除 `build/` |
 | `./lc doctor` | 检查编译器、数据、头文件、clangd 数据库 |
 
@@ -460,6 +473,7 @@ make compile ID=1
 make build JOBS=8
 make test IDS="1 2 3"
 make compdb
+make vscode
 make clean
 ```
 
@@ -487,6 +501,7 @@ make clean
 - 使用参考实现验证了普通函数题、设计题与特殊题型适配器的判题行为；抽样范围、逐题结果和后续修正记录见 [`tests/VALIDATION.md`](tests/VALIDATION.md)。
 - `compile_commands.json` 覆盖 483 个 C++ 模板；clangd 18.1.3 可自动加载并对抽查文件报告 0 errors，详见验证记录。
 - F5 调试链路已用 gdb 批量模式验证：调试构建可生成带 `-g` 信息的可执行文件，在 `Solution::twoSum` 断点处能停在对应源码行并查看参数。
+- `./lc vscode` 可从零生成 `launch.json`/`tasks.json`，默认保护内容不同的自定义文件，`--force` 可重建；`./lc compdb --debug` 可生成 Debug 参数数据库并已验证 clangd 可加载。
 
 验证是**对本地测试的验证**，不等于让 483 道题都通过了 LeetCode 全量隐藏测试；本项目不提供题解答案，模板仍是待你填写的。
 

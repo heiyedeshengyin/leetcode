@@ -834,11 +834,123 @@ def cmd_compdb(args: argparse.Namespace) -> int:
     if not script.exists():
         die(f"找不到生成脚本: {script.relative_to(ROOT)}")
     cmd = [sys.executable, str(script)]
+    if getattr(args, "debug", False):
+        cmd += ["--debug"]
     if getattr(args, "compiler", None):
         cmd += ["--compiler", args.compiler]
     if getattr(args, "cxxflags", None):
         cmd += ["--cxxflags", args.cxxflags]
+    if getattr(args, "output", None):
+        cmd += ["--output", args.output]
     return subprocess.run(cmd, cwd=ROOT).returncode
+
+
+def vscode_configs() -> dict[str, dict]:
+    """返回要生成的 launch.json / tasks.json 内容（与当前 F5 调试配置一致）。"""
+    launch = {
+        "version": "0.2.0",
+        "configurations": [
+            {
+                "name": "LC: 调试当前题目 (gdb)",
+                "type": "cppdbg",
+                "request": "launch",
+                "program": "${workspaceFolder}/build/debug/${relativeFileDirname}/solution",
+                "args": [],
+                "stopAtEntry": False,
+                "cwd": "${workspaceFolder}",
+                "environment": [],
+                "externalConsole": False,
+                "MIMode": "gdb",
+                "miDebuggerPath": "/usr/bin/gdb",
+                "setupCommands": [
+                    {
+                        "description": "启用 gdb 的 STL 容器美化显示",
+                        "text": "-enable-pretty-printing",
+                        "ignoreFailures": True,
+                    }
+                ],
+                "preLaunchTask": "LC: 构建当前题目（Debug）",
+            }
+        ],
+    }
+    tasks = {
+        "version": "2.0.0",
+        "tasks": [
+            {
+                "label": "LC: 构建当前题目（Debug）",
+                "detail": "用 -O0 -g 编译当前 solution.cpp 到 build/debug/，供 F5 调试",
+                "type": "process",
+                "command": "python3",
+                "args": [
+                    "${workspaceFolder}/scripts/debug_build.py",
+                    "${file}",
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}",
+                },
+                "group": {
+                    "kind": "build",
+                    "isDefault": True,
+                },
+                "problemMatcher": [
+                    "$gcc",
+                ],
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared",
+                    "clear": True,
+                },
+            }
+        ],
+    }
+    return {
+        ".vscode/launch.json": launch,
+        ".vscode/tasks.json": tasks,
+    }
+
+
+def cmd_vscode(args: argparse.Namespace) -> int:
+    """生成/刷新 VS Code 的 F5 调试配置（launch.json 与 tasks.json）。"""
+    vscode_dir = ROOT / ".vscode"
+    try:
+        vscode_dir.mkdir(exist_ok=True)
+    except OSError as exc:
+        die(f"无法创建 .vscode 目录: {exc}")
+    generated = 0
+    updated = 0
+    same = 0
+    skipped: list[str] = []
+    for rel_name, payload in vscode_configs().items():
+        target = ROOT / rel_name
+        content = json.dumps(payload, ensure_ascii=False, indent=4) + "\n"
+        if target.exists():
+            try:
+                current = target.read_text(encoding="utf-8")
+            except OSError as exc:
+                print(red(f"无法读取 {rel_name}: {exc}"), file=sys.stderr)
+                continue
+            if current == content:
+                print(green(f"已是最新: {rel_name}"))
+                same += 1
+                continue
+            if not args.force:
+                print(yellow(f"已存在且内容不同，跳过: {rel_name}（使用 --force 可覆盖）"))
+                skipped.append(rel_name)
+                continue
+            target.write_text(content, encoding="utf-8")
+            print(green(f"已更新: {rel_name}"))
+            updated += 1
+        else:
+            target.write_text(content, encoding="utf-8")
+            print(green(f"已生成: {rel_name}"))
+            generated += 1
+    print(
+        f"VS Code 调试配置: 新生成 {generated}，更新 {updated}，已是最新 {same}，"
+        f"跳过 {len(skipped)}。"
+    )
+    if skipped:
+        print("提示: 被跳过的文件可能已被你自定义；确认后可用 ./lc vscode --force 覆盖。")
+    return 0
 
 
 def cmd_bench_help(args: argparse.Namespace) -> int:  # pragma: no cover - 占位
@@ -858,6 +970,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  ./lc build --all -j 8          全量编译 483 个 C++ 模板\n"
             "  ./lc test --all -j 8           全量运行自动样例（未实现的模板会失败）\n"
             "  ./lc compdb                    重新生成 clangd 使用的 compile_commands.json\n"
+            "  ./lc compdb --debug            生成 Debug 参数的 compile_commands.json\n"
+            "  ./lc vscode                    生成 VS Code 的 launch.json 与 tasks.json\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -935,11 +1049,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_compdb = sub.add_parser(
         "compdb",
         aliases=["compile-db"],
-        help="重新生成 clangd 使用的 compile_commands.json",
+        help="重新生成 clangd 使用的 compile_commands.json（可加 --debug）",
     )
     p_compdb.add_argument("--compiler", help="编译器路径（默认环境变量 CXX 或 g++）")
-    p_compdb.add_argument("--cxxflags", help='编译参数（默认环境变量 LC_CXXFLAGS 或 "-std=c++17 -O2"）')
+    compdb_mode = p_compdb.add_mutually_exclusive_group()
+    compdb_mode.add_argument(
+        "--debug",
+        action="store_true",
+        help='生成 Debug 参数（默认 "-O0 -g -fno-omit-frame-pointer"，可用 LC_DEBUG_CXXFLAGS 覆盖）',
+    )
+    compdb_mode.add_argument("--cxxflags", help='编译参数（默认环境变量 LC_CXXFLAGS 或 "-std=c++17 -O2"）')
+    p_compdb.add_argument("-o", "--output", help="输出路径（默认 compile_commands.json；可另存调试版）")
     p_compdb.set_defaults(func=cmd_compdb)
+
+    p_vscode = sub.add_parser(
+        "vscode",
+        aliases=["vscode-config"],
+        help="生成 VS Code 的 launch.json 与 tasks.json（F5 调试）",
+    )
+    p_vscode.add_argument("--force", action="store_true", help="覆盖内容不同、可能已被自定义的配置文件")
+    p_vscode.set_defaults(func=cmd_vscode)
 
     return parser
 
