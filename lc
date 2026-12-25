@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """LeetCode 前 500 题本地刷题工具。
 
-只依赖 Python 3 标准库与 g++。题目数据来自 LeetCode 中国站公开接口，
-仅供本地个人刷题使用。
+只依赖 Python 3 标准库与 C++17 编译器（Windows 自动查找 MSVC，Linux 使用
+g++）。题目数据来自 LeetCode 中国站公开接口，仅供本地个人刷题使用。
 """
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import html
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -27,13 +26,36 @@ INCLUDE_DIR = ROOT / "include"
 HEADER = INCLUDE_DIR / "lc.hpp"
 
 TODO_MARKER = "TODO(leetcode)"
-DEFAULT_CXXFLAGS = "-std=c++17 -O2 -pipe"
 DIFF_ZH = {"Easy": "简单", "Medium": "中等", "Hard": "困难"}
 DIFF_ORDER = {"Easy": 0, "Medium": 1, "Hard": 2}
+CLI_NAME = "lc.cmd" if os.name == "nt" else "./lc"
+PYTHON_NAME = "py -3" if os.name == "nt" else "python3"
+
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+from toolchain import (  # noqa: E402 - 共享模块位于项目的 scripts/ 目录
+    Toolchain,
+    ToolchainError,
+    build_lock,
+    configure_utf8_stdio,
+    decode_output,
+    detect_toolchain_kind,
+    enable_windows_virtual_terminal,
+    ensure_platform_object,
+    find_clangd,
+    format_command,
+    platform_object_is_current,
+    resolve_toolchain,
+)
 
 
 def use_color() -> bool:
-    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    if not (sys.stdout.isatty() and not os.environ.get("NO_COLOR")):
+        return False
+    if os.name == "nt":
+        return enable_windows_virtual_terminal()
+    return True
 
 
 def paint(text: str, code: str) -> str:
@@ -72,7 +94,7 @@ def load_data(required: bool = True) -> dict:
         if required:
             die(
                 "找不到 data/problems.json。\n"
-                "请先运行: python3 scripts/fetch_data.py"
+                f"请先运行: {PYTHON_NAME} scripts/fetch_data.py"
             )
         return {"problems": []}
     try:
@@ -207,66 +229,96 @@ def format_examples(problem: dict, limit: int | None = 3) -> list[str]:
 # 编译与运行
 # ---------------------------------------------------------------------------
 
-def compiler() -> str:
-    cxx = os.environ.get("CXX") or "g++"
-    if shutil.which(cxx) is None:
-        die(f"找不到 C++ 编译器 {cxx!r}，请安装 g++ 或设置环境变量 CXX")
-    return cxx
+def require_toolchain() -> Toolchain:
+    """取得当前工具链；未找到编译器时给出可读错误并退出。"""
+    try:
+        return resolve_toolchain()
+    except ToolchainError as exc:
+        die(str(exc))
 
 
-def cxxflags() -> list[str]:
-    return shlex.split(os.environ.get("LC_CXXFLAGS", DEFAULT_CXXFLAGS))
+def exe_path(problem: dict, toolchain: Toolchain | None = None) -> Path:
+    tc = toolchain or resolve_toolchain()
+    return tc.release_executable(ROOT, int(problem["id"]))
 
 
-def exe_path(problem: dict) -> Path:
-    return BUILD_DIR / f"{int(problem['id']):04d}" / "solution"
+def _build_cache_current(toolchain: Toolchain, exe: Path, source: Path) -> bool:
+    if not exe.exists() or not HEADER.exists():
+        return False
+    try:
+        newest_input = max(source.stat().st_mtime, HEADER.stat().st_mtime)
+        if exe.stat().st_mtime < newest_input:
+            return False
+        stamp = exe.parent / "build.stamp"
+        if not stamp.exists():
+            return False
+        if stamp.read_text(encoding="utf-8") != toolchain.artifact_signature(ROOT, debug=False) + "\n":
+            return False
+    except OSError:
+        return False
+    if toolchain.is_msvc and not platform_object_is_current(toolchain, ROOT, debug=False):
+        return False
+    return True
 
 
-def compile_problem(problem: dict, force: bool = False, quiet: bool = False) -> tuple[bool, str, bool]:
+def compile_problem(
+    problem: dict,
+    force: bool = False,
+    quiet: bool = False,
+    toolchain: Toolchain | None = None,
+) -> tuple[bool, str, bool]:
     """编译一题。返回 (成功, 输出, 是否实际调用了编译器)。"""
     if not is_cpp_problem(problem):
         return False, "该题不是 C++ 算法题（数据库/Shell），没有可编译的 C++ 模板。", False
+    try:
+        tc = toolchain or resolve_toolchain()
+    except ToolchainError as exc:
+        return False, str(exc), False
     src = source_path(problem)
     if not src.exists():
         return False, f"源文件不存在: {src.relative_to(ROOT)}", False
-    exe = exe_path(problem)
-    if not force and exe.exists() and HEADER.exists():
-        try:
-            newest_input = max(src.stat().st_mtime, HEADER.stat().st_mtime)
-            if exe.stat().st_mtime >= newest_input:
-                return True, "", False
-        except OSError:
-            pass
+    exe = exe_path(problem, tc)
+    if not force and _build_cache_current(tc, exe, src):
+        return True, "", False
     exe.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        compiler(),
-        *cxxflags(),
-        "-I",
-        str(INCLUDE_DIR),
-        str(src),
-        "-o",
-        str(exe),
-    ]
-    started = time.perf_counter()
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=ROOT,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=180,
-        )
-    except subprocess.TimeoutExpired:
-        return False, "编译超时（>180 秒）", True
-    elapsed = time.perf_counter() - started
-    output = proc.stdout or ""
-    if proc.returncode != 0:
-        header = "编译命令: " + " ".join(shlex.quote(c) for c in cmd)
-        return False, f"{output}{header}", True
-    if not quiet:
-        print(dim(f"已编译 {src.relative_to(ROOT)} ({elapsed:.2f}s)"))
-    return True, output, True
+        platform_object = ensure_platform_object(tc, ROOT, debug=False)
+        with build_lock(exe.parent / "build.lock"):
+            if not force and _build_cache_current(tc, exe, src):
+                return True, "", False
+            cmd = tc.compile_command(
+                ROOT, src, exe, debug=False, platform_object=platform_object
+            )
+            started = time.perf_counter()
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(ROOT),
+                    env=dict(tc.env) if tc.env is not None else None,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=180,
+                )
+            except subprocess.TimeoutExpired:
+                return False, "编译超时（>180 秒）", True
+            except OSError as exc:
+                return False, f"无法启动编译器: {exc}", True
+            elapsed = time.perf_counter() - started
+            output = decode_output(proc.stdout or b"")
+            if proc.returncode != 0:
+                header = "编译命令: " + format_command(cmd)
+                return False, f"{output.rstrip()}\n{header}" if output else header, True
+            try:
+                (exe.parent / "build.stamp").write_text(
+                    tc.artifact_signature(ROOT, debug=False) + "\n", encoding="utf-8"
+                )
+            except OSError:
+                pass
+            if not quiet:
+                print(dim(f"已编译 {src.relative_to(ROOT)} ({elapsed:.2f}s)"))
+            return True, output, True
+    except ToolchainError as exc:
+        return False, str(exc), False
 
 
 def resolve_ids(data: dict, raw_ids: list[str], use_all: bool, default_all: bool = False) -> list[int]:
@@ -318,7 +370,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     by_id = problems_by_id(data)
     ids = resolve_ids(data, args.ids, False)
     if not ids:
-        die("请提供题号，例如: ./lc run 1")
+        die(f"请提供题号，例如: {CLI_NAME} run 1")
     if len(ids) > 1:
         # 多题模式：逐题运行，任何一题失败则整体返回非 0
         worst = 0
@@ -337,12 +389,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         if note.exists():
             print(f"本地说明: {note.relative_to(ROOT)}")
         return 2
-    ok, output, _ = compile_problem(problem, force=args.force)
+    tc = require_toolchain()
+    ok, output, _ = compile_problem(problem, force=args.force, toolchain=tc)
     if not ok:
         print(red(f"编译失败: {qid}. {problem_title(problem)}"), file=sys.stderr)
         print(output, file=sys.stderr)
         return 1
-    exe = exe_path(problem)
+    exe = exe_path(problem, tc)
     cmd = [str(exe)]
     if args.case is not None:
         cmd += ["--case", str(args.case)]
@@ -357,7 +410,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     by_id = problems_by_id(data)
     ids = resolve_ids(data, args.ids, False)
     if len(ids) != 1:
-        die("bench 一次只接受一个题号，例如: ./lc bench 1 -n 200")
+        die(f"bench 一次只接受一个题号，例如: {CLI_NAME} bench 1 -n 200")
     qid = ids[0]
     problem = by_id[qid]
     if not is_cpp_problem(problem):
@@ -367,12 +420,13 @@ def cmd_bench(args: argparse.Namespace) -> int:
         die("-n/--iterations 必须 ≥ 1")
     if args.warmup is not None and args.warmup < 0:
         die("--warmup 必须 ≥ 0")
-    ok, output, _ = compile_problem(problem, force=args.force)
+    tc = require_toolchain()
+    ok, output, _ = compile_problem(problem, force=args.force, toolchain=tc)
     if not ok:
         print(red(f"编译失败: {qid}. {problem_title(problem)}"), file=sys.stderr)
         print(output, file=sys.stderr)
         return 1
-    cmd = [str(exe_path(problem)), f"--bench={args.iterations}"]
+    cmd = [str(exe_path(problem, tc)), f"--bench={args.iterations}"]
     if args.warmup is not None:
         cmd.append(f"--warmup={args.warmup}")
     cmd += run_args_for(getattr(args, "passthrough", []))
@@ -385,13 +439,20 @@ def cmd_compile(args: argparse.Namespace) -> int:
     if not ids:
         die("请提供题号或 --all")
     problems = [problems_by_id(data)[qid] for qid in ids]
+    tc = require_toolchain()
+    try:
+        ensure_platform_object(tc, ROOT, debug=False)
+    except ToolchainError as exc:
+        die(str(exc))
     failed: list[int] = []
     compiled = 0
     skipped = 0
     started = time.perf_counter()
     for i, problem in enumerate(problems, 1):
         qid = int(problem["id"])
-        ok, output, did_compile = compile_problem(problem, force=args.force, quiet=args.quiet)
+        ok, output, did_compile = compile_problem(
+            problem, force=args.force, quiet=args.quiet, toolchain=tc
+        )
         if ok:
             compiled += 1
             skipped += 0 if did_compile else 1
@@ -425,6 +486,11 @@ def cmd_test(args: argparse.Namespace) -> int:
     problems = [by_id[qid] for qid in ids]
     if args.jobs < 1:
         die("--jobs 必须 ≥ 1")
+    tc = require_toolchain()
+    try:
+        ensure_platform_object(tc, ROOT, debug=False)
+    except ToolchainError as exc:
+        die(str(exc))
 
     def work(problem: dict) -> tuple[int, str, str, str]:
         qid = int(problem["id"])
@@ -442,18 +508,17 @@ def cmd_test(args: argparse.Namespace) -> int:
             and "suite.add(" not in source_text
             and "suite.add_custom(" not in source_text
         )
-        exe = exe_path(problem)
-        if not exe.exists() or HEADER.exists() and (
-            max(src.stat().st_mtime, HEADER.stat().st_mtime) > exe.stat().st_mtime
-        ):
-            ok, output, _ = compile_problem(problem, force=False, quiet=True)
-            if not ok:
-                return qid, "compile_error", output, ""
+        ok, output, _ = compile_problem(problem, force=False, quiet=True, toolchain=tc)
+        if not ok:
+            return qid, "compile_error", output, ""
+        exe = exe_path(problem, tc)
         try:
             proc = subprocess.run(
                 [str(exe)] + run_args_for(getattr(args, "passthrough", [])),
                 cwd=ROOT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 timeout=args.timeout,
@@ -536,13 +601,20 @@ def cmd_build(args: argparse.Namespace) -> int:
     if not problems:
         print("所选题目都不是 C++ 算法题，没有可编译内容。")
         return 2
+    tc = require_toolchain()
+    try:
+        ensure_platform_object(tc, ROOT, debug=False)
+    except ToolchainError as exc:
+        die(str(exc))
     started = time.perf_counter()
     failures: list[tuple[int, str]] = []
     fresh = 0
     up_to_date = 0
 
     def work(problem: dict) -> tuple[int, bool, str, bool]:
-        ok, output, did_compile = compile_problem(problem, force=args.force, quiet=True)
+        ok, output, did_compile = compile_problem(
+            problem, force=args.force, quiet=True, toolchain=tc
+        )
         return int(problem["id"]), ok, output, did_compile
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
@@ -793,17 +865,45 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(bold("环境检查"))
     print(f"  项目目录: {ROOT}")
     print(f"  Python: {sys.version.split()[0]}  ({sys.executable})")
-    cxx = os.environ.get("CXX") or "g++"
-    found = shutil.which(cxx)
-    print(f"  编译器: {cxx} -> {found or '未找到'}")
-    if found:
+    tc: Toolchain | None = None
+    try:
+        tc = resolve_toolchain()
+    except ToolchainError as exc:
+        print("  编译器: 未就绪")
+        for line in str(exc).splitlines():
+            print(f"    {line}")
+    if tc is not None:
+        label = "MSVC (x64)" if tc.is_msvc else "gcc 兼容编译器"
+        print(f"  工具链: {label}")
+        if tc.is_msvc:
+            print(f"  开发环境: {tc.env_source}")
+        print(f"  编译器: {tc.compiler}")
         try:
-            ver = subprocess.run([cxx, "--version"], text=True, capture_output=True, timeout=10)
-            print("  版本: " + (ver.stdout.splitlines()[0] if ver.stdout else "未知"))
+            version_args = [] if tc.is_msvc else ["--version"]
+            ver = subprocess.run(
+                [tc.compiler, *version_args],
+                env=dict(tc.env) if tc.env is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=10,
+            )
+            lines = [
+                line.strip()
+                for line in decode_output(ver.stdout or b"").splitlines()
+                if line.strip()
+            ]
+            print("  版本: " + (lines[0] if lines else "未知"))
         except Exception as exc:  # noqa: BLE001
             print(f"  版本获取失败: {exc}")
-    print(f"  编译参数: {' '.join(cxxflags())}（可用 LC_CXXFLAGS 覆盖）")
+        print(f"  发布参数: {' '.join(tc.release_flags)}（可用 LC_CXXFLAGS 覆盖）")
+        print(f"  调试参数: {' '.join(tc.debug_flags)}（可用 LC_DEBUG_CXXFLAGS 覆盖）")
     print(f"  头文件: {'存在' if HEADER.exists() else '缺失'} ({HEADER.relative_to(ROOT)})")
+    helper = INCLUDE_DIR / "lc_platform_win.cpp"
+    if tc is not None and tc.is_msvc:
+        print(
+            f"  Windows 平台支持: {'存在' if helper.exists() else '缺失'} "
+            f"({helper.relative_to(ROOT)})"
+        )
     print(f"  数据文件: {'存在' if DATA_FILE.exists() else '缺失'} ({DATA_FILE.relative_to(ROOT)})")
     if DATA_FILE.exists():
         try:
@@ -822,10 +922,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         db_text = "缺失"
     print(f"  clangd 数据库: {db_text} ({db_path.relative_to(ROOT)})")
-    print(f"  生成数据库命令: ./lc compdb")
-    clangd_path = shutil.which("clangd")
+    print(f"  生成数据库命令: {CLI_NAME} compdb")
+    clangd_path = find_clangd(tc)
     print(f"  clangd 可执行文件: {clangd_path or '未在 PATH 中找到（VSCode 扩展通常自带，不影响使用）'}")
-    return 0
+    return 0 if tc is not None else 1
 
 
 def cmd_compdb(args: argparse.Namespace) -> int:
@@ -845,8 +945,66 @@ def cmd_compdb(args: argparse.Namespace) -> int:
     return subprocess.run(cmd, cwd=ROOT).returncode
 
 
-def vscode_configs() -> dict[str, dict]:
+def vscode_configs(toolchain_kind: str | None = None) -> dict[str, dict]:
     """返回要生成的 launch.json / tasks.json 内容（与当前 F5 调试配置一致）。"""
+    kind = toolchain_kind or detect_toolchain_kind()
+    if kind == "msvc":
+        launch = {
+            "version": "0.2.0",
+            "configurations": [
+                {
+                    "name": "LC: 调试当前题目 (MSVC)",
+                    "type": "cppvsdbg",
+                    "request": "launch",
+                    "program": "${workspaceFolder}/build/msvc-x64/debug/${relativeFileDirname}/solution.exe",
+                    "args": [],
+                    "stopAtEntry": False,
+                    "cwd": "${workspaceFolder}",
+                    "environment": [],
+                    "console": "integratedTerminal",
+                    "preLaunchTask": "LC: 构建当前题目（Debug）",
+                }
+            ],
+        }
+        tasks = {
+            "version": "2.0.0",
+            "tasks": [
+                {
+                    "label": "LC: 构建当前题目（Debug）",
+                    "detail": "用 MSVC (/Od /Zi) 编译当前 solution.cpp 到 build/msvc-x64/debug/，供 F5 调试",
+                    "type": "process",
+                    "command": sys.executable,
+                    "args": [
+                        "${workspaceFolder}/scripts/debug_build.py",
+                        "${file}",
+                    ],
+                    "options": {
+                        "cwd": "${workspaceFolder}",
+                    },
+                    "group": {
+                        "kind": "build",
+                        "isDefault": True,
+                    },
+                    "problemMatcher": [
+                        "$msCompile",
+                    ],
+                    "presentation": {
+                        "reveal": "always",
+                        "panel": "shared",
+                        "clear": True,
+                    },
+                }
+            ],
+        }
+        return {
+            ".vscode/launch.json": launch,
+            ".vscode/tasks.json": tasks,
+        }
+    if os.name == "nt":
+        raise ToolchainError(
+            "Windows 下的 F5 调试配置目前仅支持 MSVC 工具链。"
+            "请移除 CXX/LC_TOOLCHAIN 中的非 MSVC 设置后再运行 vscode 命令。"
+        )
     launch = {
         "version": "0.2.0",
         "configurations": [
@@ -911,6 +1069,10 @@ def vscode_configs() -> dict[str, dict]:
 
 def cmd_vscode(args: argparse.Namespace) -> int:
     """生成/刷新 VS Code 的 F5 调试配置（launch.json 与 tasks.json）。"""
+    try:
+        configs = vscode_configs()
+    except ToolchainError as exc:
+        die(str(exc))
     vscode_dir = ROOT / ".vscode"
     try:
         vscode_dir.mkdir(exist_ok=True)
@@ -920,7 +1082,7 @@ def cmd_vscode(args: argparse.Namespace) -> int:
     updated = 0
     same = 0
     skipped: list[str] = []
-    for rel_name, payload in vscode_configs().items():
+    for rel_name, payload in configs.items():
         target = ROOT / rel_name
         content = json.dumps(payload, ensure_ascii=False, indent=4) + "\n"
         if target.exists():
@@ -949,7 +1111,7 @@ def cmd_vscode(args: argparse.Namespace) -> int:
         f"跳过 {len(skipped)}。"
     )
     if skipped:
-        print("提示: 被跳过的文件可能已被你自定义；确认后可用 ./lc vscode --force 覆盖。")
+        print(f"提示: 被跳过的文件可能已被你自定义；确认后可用 {CLI_NAME} vscode --force 覆盖。")
     return 0
 
 
@@ -959,19 +1121,19 @@ def cmd_bench_help(args: argparse.Namespace) -> int:  # pragma: no cover - 占�
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="./lc",
+        prog=CLI_NAME,
         description="LeetCode 前 500 题本地 C++ 刷题工具：编辑模板 → 编译运行 → 样例评测 → 用时/内存分析。",
         epilog=(
             "常用示例:\n"
-            "  ./lc list --difficulty easy    列出简单题\n"
-            "  ./lc show 1 --statement        查看题目与题面\n"
-            "  ./lc run 1                     编译并运行样例\n"
-            "  ./lc bench 1 -n 500            重复 500 次并统计用时与内存\n"
-            "  ./lc build --all -j 8          全量编译 483 个 C++ 模板\n"
-            "  ./lc test --all -j 8           全量运行自动样例（未实现的模板会失败）\n"
-            "  ./lc compdb                    重新生成 clangd 使用的 compile_commands.json\n"
-            "  ./lc compdb --debug            生成 Debug 参数的 compile_commands.json\n"
-            "  ./lc vscode                    生成 VS Code 的 launch.json 与 tasks.json\n"
+            f"  {CLI_NAME} list --difficulty easy    列出简单题\n"
+            f"  {CLI_NAME} show 1 --statement        查看题目与题面\n"
+            f"  {CLI_NAME} run 1                     编译并运行样例\n"
+            f"  {CLI_NAME} bench 1 -n 500            重复 500 次并统计用时与内存\n"
+            f"  {CLI_NAME} build --all -j 8          全量编译 483 个 C++ 模板\n"
+            f"  {CLI_NAME} test --all -j 8           全量运行自动样例（未实现的模板会失败）\n"
+            f"  {CLI_NAME} compdb                    重新生成 clangd 使用的 compile_commands.json\n"
+            f"  {CLI_NAME} compdb --debug            生成 Debug 参数的 compile_commands.json\n"
+            f"  {CLI_NAME} vscode                    生成 VS Code 的 launch.json 与 tasks.json\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1051,14 +1213,14 @@ def build_parser() -> argparse.ArgumentParser:
         aliases=["compile-db"],
         help="重新生成 clangd 使用的 compile_commands.json（可加 --debug）",
     )
-    p_compdb.add_argument("--compiler", help="编译器路径（默认环境变量 CXX 或 g++）")
+    p_compdb.add_argument("--compiler", help="编译器路径（默认环境变量 CXX，Windows 为 MSVC，Linux 为 g++）")
     compdb_mode = p_compdb.add_mutually_exclusive_group()
     compdb_mode.add_argument(
         "--debug",
         action="store_true",
-        help='生成 Debug 参数（默认 "-O0 -g -fno-omit-frame-pointer"，可用 LC_DEBUG_CXXFLAGS 覆盖）',
+        help="生成 Debug 参数（MSVC: /Od /Zi；g++: -O0 -g；可用 LC_DEBUG_CXXFLAGS 覆盖）",
     )
-    compdb_mode.add_argument("--cxxflags", help='编译参数（默认环境变量 LC_CXXFLAGS 或 "-std=c++17 -O2"）')
+    compdb_mode.add_argument("--cxxflags", help="自定义编译参数（默认使用当前工具链的优化参数或 LC_CXXFLAGS）")
     p_compdb.add_argument("-o", "--output", help="输出路径（默认 compile_commands.json；可另存调试版）")
     p_compdb.set_defaults(func=cmd_compdb)
 
@@ -1084,7 +1246,7 @@ def main(argv: list[str] | None = None) -> int:
             if data.get("problems"):
                 total = len(data["problems"])
                 cpp = sum(1 for p in data["problems"] if is_cpp_problem(p))
-                print(f"当前题库: {total} 题，其中 {cpp} 题有 C++ 模板。先试试: ./lc list --limit 10")
+                print(f"当前题库: {total} 题，其中 {cpp} 题有 C++ 模板。先试试: {CLI_NAME} list --limit 10")
         except SystemExit:
             pass
         return 0
@@ -1096,6 +1258,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    configure_utf8_stdio()
     try:
         sys.exit(main())
     except KeyboardInterrupt:

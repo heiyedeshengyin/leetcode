@@ -4,7 +4,8 @@
 //   * 题目文件只写 class Solution（或设计类）+ 自动生成的 main，不关心 IO 细节。
 //   * 提供 ListNode / TreeNode 通用定义、LeetCode 风格构造与序列化、JSON 语义比较、
 //     纯求解计时以及 TestSuite 测试壳。
-//   * 仅依赖 C++17 标准库与 Linux 的 /proc、getrusage、isatty；不定义 main，
+//   * 仅依赖 C++17 标准库；Linux 使用 /proc、getrusage、isatty，Windows
+//     使用配套的 lc_platform_win.cpp（Windows 工作集与终端检测）；不定义 main，
 //     不在全局 using namespace std，不定义 Solution / Node / swap 等常见名字。
 //
 // 注意：
@@ -674,10 +675,45 @@ inline bool float_values_equal(const JsonValue &left, const JsonValue &right, lo
     return false;
 }
 
-// /proc/self/status 中 VmHWM / VmRSS 的快照（单位 KiB）；不可用时为 -1。
+// 进程内存快照（单位 KiB）；不可用时为 -1。
+// Linux 读取 /proc/self/status 的 VmHWM / VmRSS 并用 getrusage 兜底；
+// Windows 读取进程工作集（Working Set）与峰值工作集。
 struct MemorySnapshot {
     long long peak_rss_kib = -1;
     long long current_rss_kib = -1;
+};
+
+#if defined(_WIN32)
+// 定义在 include/lc_platform_win.cpp；不在此处包含 <windows.h>，避免宏污染题解。
+bool windows_stdout_is_tty();
+bool windows_enable_virtual_terminal();
+bool read_windows_memory_kib(long long &peak_kib, long long &current_kib);
+bool windows_console_begin_utf8();
+void windows_console_end_utf8();
+#endif
+
+// TestSuite::run 期间在 Windows 真实控制台中临时使用 UTF-8 代码页，
+// 使 /utf-8 编译出的中文输出在 F5 调试终端、VS Code 集成终端和独立 exe 中正常显示。
+// 没有控制台（例如纯管道/CI 捕获）时不切换；退出作用域（包括异常路径）自动恢复原代码页。
+class ScopedWindowsConsoleUtf8 {
+public:
+    ScopedWindowsConsoleUtf8() {
+#if defined(_WIN32)
+        active_ = windows_console_begin_utf8();
+#endif
+    }
+
+    ~ScopedWindowsConsoleUtf8() {
+#if defined(_WIN32)
+        if (active_) windows_console_end_utf8();
+#endif
+    }
+
+    ScopedWindowsConsoleUtf8(const ScopedWindowsConsoleUtf8 &) = delete;
+    ScopedWindowsConsoleUtf8 &operator=(const ScopedWindowsConsoleUtf8 &) = delete;
+
+private:
+    bool active_ = false;
 };
 
 inline long long parse_status_kib(const std::string &line) {
@@ -719,6 +755,13 @@ inline MemorySnapshot read_memory_snapshot() {
             if (snapshot.current_rss_kib < 0) snapshot.current_rss_kib = max_rss_kib;
         }
     }
+#elif defined(_WIN32)
+    long long peak_kib = -1;
+    long long current_kib = -1;
+    if (read_windows_memory_kib(peak_kib, current_kib)) {
+        snapshot.peak_rss_kib = peak_kib;
+        snapshot.current_rss_kib = current_kib;
+    }
 #endif
     return snapshot;
 }
@@ -731,7 +774,10 @@ inline bool colors_enabled() {
     }
     const char *no_color = std::getenv("NO_COLOR");
     if (no_color != nullptr && no_color[0] != '\0') return false;
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(_WIN32)
+    if (!windows_stdout_is_tty()) return false;
+    return windows_enable_virtual_terminal();
+#elif defined(__unix__) || defined(__APPLE__)
     if (::isatty(STDOUT_FILENO) == 0) return false;
     return true;
 #else
@@ -1188,6 +1234,7 @@ public:
     }
 
     int run(int argc, char **argv) {
+        const detail::ScopedWindowsConsoleUtf8 console_utf8_guard;
         for (int i = 1; i < argc; ++i) {
             const char *raw = (argv != nullptr) ? argv[i] : nullptr;
             const std::string argument = (raw != nullptr) ? raw : "";

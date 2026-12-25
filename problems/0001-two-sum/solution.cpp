@@ -15,8 +15,17 @@ using namespace std;
 class Solution {
 public:
     vector<int> twoSum(vector<int>& nums, int target) {
-        // TODO(leetcode): 在这里写你的解法
-        return {};
+        unordered_map<int, int> map;
+
+        for (int i = 0; i < nums.size(); i++) {
+            auto find = map.find(target - nums[i]);
+            if (find != map.end()) {
+                return {find->second, i};
+            }
+            map.insert({nums[i], i});
+        }
+
+        return {0, 0};
     }
 };
 

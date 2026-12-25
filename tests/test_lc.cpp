@@ -94,9 +94,25 @@ void section(const char *name) { std::cout << "\n== " << name << " ==\n"; }
     ::check_string((actual), (expected), #actual, __FILE__, __LINE__)
 
 int main() {
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(_WIN32)
+    ::_putenv_s("LC_NO_COLOR", "1");
+#elif defined(__unix__) || defined(__APPLE__)
     ::setenv("LC_NO_COLOR", "1", 1);
 #endif
+
+    section("进程内存快照");
+    {
+#if defined(__linux__) || defined(_WIN32)
+        const lc::detail::MemorySnapshot snapshot = lc::detail::read_memory_snapshot();
+        CHECK(snapshot.peak_rss_kib > 0);
+        CHECK(snapshot.current_rss_kib > 0);
+        CHECK(snapshot.peak_rss_kib >= snapshot.current_rss_kib);
+#else
+        const lc::detail::MemorySnapshot snapshot = lc::detail::read_memory_snapshot();
+        CHECK(snapshot.peak_rss_kib == -1);
+        CHECK(snapshot.current_rss_kib == -1);
+#endif
+    }
 
     section("to_json 基础类型");
     CHECK_STR(lc::to_json(true), "true");
