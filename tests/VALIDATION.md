@@ -137,6 +137,22 @@ clangd --check=problems/0430-flatten-a-multilevel-doubly-linked-list/solution.cp
 - `./lc compdb`、`make compdb` 均可重新生成；`python3 scripts/generate.py` 在生成结束后自动刷新该文件。
 - `./lc doctor` 会显示数据库条目数、clangd 可执行文件位置。
 
+### 4.6 F5 调试链路验证
+
+```bash
+python3 scripts/debug_build.py problems/0001-two-sum/solution.cpp
+gdb -q -batch -ex 'break Solution::twoSum' -ex 'run' -ex 'bt 3' -ex 'info args' \
+    build/debug/problems/0001-two-sum/solution
+```
+
+结果：
+
+- `.vscode/launch.json`、`.vscode/tasks.json` 均为合法 JSON；`preLaunchTask` 与任务标签 `LC: 构建当前题目（Debug）` 一致。
+- 调试构建脚本按当前 `problems/<题目>/solution.cpp` 输出到 `build/debug/problems/<题目>/solution`，与 `launch.json` 中 `${workspaceFolder}/build/debug/${relativeFileDirname}/solution` 的路径规则一致。
+- 调试编译参数为 `-std=c++17 -O0 -g -fno-omit-frame-pointer -I include`；调试文件与 `-O2` 的 `lc` 构建分离。
+- gdb 在 `Solution::twoSum` 的源码第 17 行命中断点，`bt` 显示 `main → lambda → lc::timed → Solution::twoSum`，`info args` 能读到 `nums = {2,7,11,15}`、`target = 9`，说明调试符号和源码行映射正常。
+- 未在图形界面中自动点击 F5（终端环境无法驱动 VS Code UI）；验证的是 F5 实际依赖的编译任务、路径解析和 gdb 启动/断点链路。
+
 ## 5. 验证的边界
 
 - 参考实现测试的是**本地样例**和少量探针，不等价于 LeetCode 全部隐藏用例、时间限制和大规模性能测试。

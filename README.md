@@ -28,7 +28,7 @@ $EDITOR problems/0001-two-sum/solution.cpp
 ./lc bench 1 -n 1000                     # 重复 1000 次，统计用时与内存
 ```
 
-模板里的 `class Solution` 初始是空实现并带 `TODO(leetcode)` 标记，所以第一次 `run` 会编译成功但样例 FAIL，这是正常的。写完代码后直接再次 `./lc run 1` 即可，修改过的源文件会自动重新编译。
+模板里的 `class Solution` 初始是空实现并带 `TODO(leetcode)` 标记，所以第一次 `run` 会编译成功但样例 FAIL，这是正常的。写完代码后直接再次 `./lc run 1` 即可，修改过的源文件会自动重新编译。也可以在题目文件中设置断点后按 **F5** 调试（见 4.7 节）。
 
 想确认环境：
 
@@ -47,6 +47,9 @@ $EDITOR problems/0001-two-sum/solution.cpp
 ├── Makefile                   # make run/bench/build/test 等快捷方式
 ├── README.md                  # 本文件
 ├── compile_commands.json      # clangd 编译数据库（483 个 C++ 文件）
+├── .vscode/
+│   ├── launch.json            # F5 调试配置（gdb / cppdbg）
+│   └── tasks.json             # F5 前编译当前题目的调试版本
 ├── include/
 │   └── lc.hpp                 # header-only 评测/序列化/计时/内存框架
 ├── problems/
@@ -61,7 +64,8 @@ $EDITOR problems/0001-two-sum/solution.cpp
 ├── scripts/
 │   ├── fetch_data.py          # 抓取/规范化题库（带缓存、重试、限速）
 │   ├── generate.py            # 生成模板、样例测试与特殊题型适配
-│   └── generate_compile_commands.py  # 生成 clangd 编译数据库
+│   ├── generate_compile_commands.py  # 生成 clangd 编译数据库
+│   └── debug_build.py         # F5 调试前编译当前 solution.cpp
 ├── tests/
 │   ├── test_lc.cpp            # lc.hpp 自测
 │   ├── mock_solution.cpp      # 模拟题目集成自测
@@ -250,6 +254,36 @@ CXX=clang++ LC_CXXFLAGS="-std=c++20 -O2" ./lc compdb
 - `python3 scripts/generate.py` 在生成结束时也会自动刷新该文件；即使只生成单个题，数据库仍覆盖全部 C++ 题。
 - 如 clangd 找不到 C++ 标准库头文件，可让 clangd 查询系统 g++：在 clangd 启动参数中加入 `--query-driver=/usr/bin/g++*`（或实际 g++ 路径）。本机 clangd 18.1.3 直接读取数据库即可正常解析，无需额外设置。
 - 已实测：`clangd 18.1.3` 加载数据库后，对 1、116、430 等题执行 `clangd --check=...` 均为 **0 errors**。
+
+---
+
+### 4.7 VS Code 按 F5 调试（gdb）
+
+`.vscode/launch.json` + `.vscode/tasks.json` 已经配置好“一键调试当前题目”：
+
+1. 打开要调试的题目文件，例如 `problems/0001-two-sum/solution.cpp`；
+2. 在代码行号左侧点击设置断点（可选，不设断点则直接运行到程序结束）；
+3. 按 **F5**（或“运行和调试”面板 → `LC: 调试当前题目 (gdb)` → 绿色启动按钮）。
+
+F5 会自动执行以下流程：
+
+- 运行前置任务 `LC: 构建当前题目（Debug）`，调用 [`scripts/debug_build.py`](scripts/debug_build.py) 编译**当前活动文件**；
+- 调试编译参数：`g++ -std=c++17 -O0 -g -fno-omit-frame-pointer -I include`，输出到 `build/debug/problems/<题目目录>/solution`；
+- 用 gdb 启动调试程序，工作目录为项目根目录；支持断点、单步（F10/F11）、变量查看、监视、调用栈；
+- 程序带 `--case` 参数时可只运行指定样例。默认运行全部本地样例；如想只调某一个样例，把 `.vscode/launch.json` 中的 `"args": []` 改成 `"args": ["--case", "2"]` 即可。
+
+前置条件（本机已满足）：
+
+- VS Code 的 **C/C++ 扩展**（`ms-vscode.cpptools`，提供 `cppdbg` 调试器）和 `gdb`；`clangd` 负责代码补全/跳转，**不负责调试**，两者可以共存。若同时装了 C/C++ 扩展，建议关闭其 IntelliSense，只用它做调试。
+- 用 VS Code 打开**项目根目录**，并让当前活动编辑器是某个 `problems/<题目>/solution.cpp`；在其他文件上按 F5 会提示“F5 调试只支持 problems/<题号-slug>/solution.cpp”。
+- 当前 `launch.json` 的 `miDebuggerPath` 是 `/usr/bin/gdb`；如果 gdb 在其他位置，修改该项即可。
+
+其他细节：
+
+- 调试编译与 `./lc run` / `./lc bench` 使用的 `-O2` 构建完全分开，互不影响；调试路径在 `build/debug/`，`./lc clean` 会一起清理。
+- `Ctrl+Shift+B` 也可以单独运行“LC: 构建当前题目（Debug）”（不启动调试）。
+- 如需更换调试编译器或参数，可在启动 VS Code 时的环境里设置 `CXX`、`LC_DEBUG_CXXFLAGS`，例如 `CXX=clang++ LC_DEBUG_CXXFLAGS="-std=c++20 -O0 -g"`。
+- 空模板按 F5 时程序会运行本地测试并报告 FAIL（这是模板未实现时的正常行为）；在 `class Solution` 中设置断点后即可进入你的实现。
 
 ---
 
@@ -452,6 +486,7 @@ make clean
 - 评测框架 `include/lc.hpp` 自带 418 项自测检查及模拟题目集成测试，覆盖 JSON 比较、序列化、计时、异常、基准参数等；见 [`tests/README.md`](tests/README.md)。
 - 使用参考实现验证了普通函数题、设计题与特殊题型适配器的判题行为；抽样范围、逐题结果和后续修正记录见 [`tests/VALIDATION.md`](tests/VALIDATION.md)。
 - `compile_commands.json` 覆盖 483 个 C++ 模板；clangd 18.1.3 可自动加载并对抽查文件报告 0 errors，详见验证记录。
+- F5 调试链路已用 gdb 批量模式验证：调试构建可生成带 `-g` 信息的可执行文件，在 `Solution::twoSum` 断点处能停在对应源码行并查看参数。
 
 验证是**对本地测试的验证**，不等于让 483 道题都通过了 LeetCode 全量隐藏测试；本项目不提供题解答案，模板仍是待你填写的。
 
@@ -468,6 +503,7 @@ make clean
 7. **快照性质**：题目描述、示例和签名来自 2026-12-24 的数据快照，之后 LeetCode 可能更新题面/测试/默认签名。重新抓取可更新数据，但生成器的特殊适配需随题目变化维护。
 8. **不要公开再分发题面**：本工作区保存了题面全文以便离线阅读，请仅在个人本地使用。
 9. **clangd 编译数据库使用绝对路径**：移动/复制工作区后需运行 `./lc compdb` 重新生成，否则 clangd 可能无法解析头文件或源文件。
+10. **F5 调试配置面向本机 Linux + gdb + C/C++ 扩展**：若使用 CodeLLDB 等其他调试器，或 gdb 不在 `/usr/bin/gdb`，需要自行调整 `.vscode/launch.json`。
 
 ---
 
