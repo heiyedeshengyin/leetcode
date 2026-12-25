@@ -259,7 +259,7 @@ Windows 下无需手动执行上面的编译命令时，日常开发直接使用
 
 实测结果：
 
-- `tests/test_lc.cpp`：在原有 418 项基础上新增 3 项平台内存快照检查，共 **421 项检查**；Windows/MSVC 实测 **421 项检查，失败 0 项，退出码 0**。Linux 上原有 `-Wall -Wextra -Wpedantic` 无警告（另用 `-Wshadow` 检查也无警告）；本次 Windows 改动未在 Linux 重新执行。
+- `tests/test_lc.cpp`：在原有 418 项基础上新增 3 项平台内存快照检查，共 **421 项检查**；Windows/MSVC 实测 **421 项检查，失败 0 项，退出码 0**。Windows 兼容改动后在 Linux 上复核（g++ 13.3 与 clang++ 18.1.3）：同样 **421 项检查，失败 0 项，退出码 0**；`-Wall -Wextra -Wpedantic -Wshadow` 无警告。
 - `tests/mock_solution.cpp` 普通模式：共 11 例，通过 10，失败 0，异常 0，手动核对 1，退出码 0。
 - `tests/mock_solution.cpp --bench=50 --warmup=3`：成功样例 11/11，手动核对 1 例（成功 1 例），退出码 0；输出含 `平均/中位/P95/最小/最大`、`计时来源`、`基准汇总`、`平均单轮耗时`、`基准阶段总耗时`、`基线峰值 RSS`、`结束峰值 RSS`、`增量`、`lc run` 提示。Windows/MSVC 下同样通过，内存段给出工作集 KiB 数值。
 - 两翻译单元同时包含 `lc.hpp` 链接运行通过（无重复符号）；Linux 上 `-fsanitize=address,undefined`（含 LeakSanitizer）运行自测与 mock 无报错、无泄漏报告。

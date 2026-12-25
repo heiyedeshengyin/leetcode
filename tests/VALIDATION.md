@@ -43,7 +43,7 @@ g++ -std=c++17 -O2 -Iinclude tests/mock_solution.cpp -o /tmp/lc_mock && /tmp/lc_
 
 结果：
 
-- `tests/test_lc.cpp`：**418 项检查，失败 0 项**，退出码 0。
+- `tests/test_lc.cpp`：**418 项检查**（2026-12-24 改动前版本；新增 3 项平台内存快照检查后当前为 421 项），失败 0 项，退出码 0。
 - `tests/mock_solution.cpp`：11 个样例，10 PASS + 1 手动核对，失败 0；基准模式 11/11 成功，输出包含平均/中位/P95/最小/最大、内存基线/结束/增量。
 
 覆盖点包括：JSON 解析与四种比较模式、`to_json` 各类型与转义、链表/树构造与序列化、`timed` 的 void/非 void/异常、TestSuite 的 PASS/FAIL/ERROR/手动核对、`--case`、`--bench`、`--warmup`、参数错误与退出码。详见 [`README.md`](README.md)。

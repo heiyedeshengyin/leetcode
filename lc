@@ -949,6 +949,11 @@ def vscode_configs(toolchain_kind: str | None = None) -> dict[str, dict]:
     """返回要生成的 launch.json / tasks.json 内容（与当前 F5 调试配置一致）。"""
     kind = toolchain_kind or detect_toolchain_kind()
     if kind == "msvc":
+        if os.name != "nt":
+            raise ToolchainError(
+                "MSVC 工具链仅支持在 Windows 上使用。\n"
+                "请删除 CXX/LC_TOOLCHAIN 中的 MSVC 设置（Linux 使用 g++/clang++）。"
+            )
         launch = {
             "version": "0.2.0",
             "configurations": [

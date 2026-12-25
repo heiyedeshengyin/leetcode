@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import errno
 import hashlib
 import json
 import locale
@@ -350,39 +351,65 @@ def configure_utf8_stdio() -> None:
 def build_lock(path: Path, timeout: float = 240.0) -> Iterator[None]:
     """跨进程串行化同一个构建产物的写入。
 
-    单个 lc 进程内的并发已经由线程池外的预构建和线程锁覆盖；这里用字节范围锁
-    防止多个终端同时首次构建时争用同一个 obj / exe / PDB。锁随进程退出自动释放。
+    单个 lc 进程内的并发已经由线程池外的预构建和线程锁覆盖；这里用文件锁
+    防止多个终端同时首次构建时争用同一个 obj / exe / PDB，并避免并发写入
+    exe 与 build.stamp 时出现签名和产物不匹配。锁随进程退出自动释放。
     """
-    if not IS_WINDOWS:
-        yield
-        return
-    import msvcrt
-
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(path, "a+b")
+    if IS_WINDOWS:
+        import msvcrt
+
+        try:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise ToolchainError(
+                            f"等待其他构建进程释放锁超时（>{timeout:.0f} 秒）: {path}"
+                        ) from exc
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        finally:
+            handle.close()
+        return
+
+    import fcntl
+
     try:
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
         deadline = time.monotonic() + timeout
         while True:
             try:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError as exc:
                 if time.monotonic() >= deadline:
                     raise ToolchainError(
                         f"等待其他构建进程释放锁超时（>{timeout:.0f} 秒）: {path}"
                     ) from exc
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise ToolchainError(f"无法锁定构建文件 {path}: {exc}") from exc
                 time.sleep(0.1)
         try:
             yield
         finally:
             try:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
     finally:
@@ -622,7 +649,9 @@ def _resolve_gcc(compiler_override: str | None) -> Toolchain:
     return Toolchain(
         kind="gcc",
         name="gcc",
-        compiler=str(Path(found).resolve()),
+        # 不能 resolve()：clang++ 等驱动依赖 argv[0] 判断是否按 C++ 驱动链接
+        # 标准库；/usr/bin/clang++ 解析后会变成 clang，导致链接阶段缺少 libstdc++。
+        compiler=os.path.abspath(found),
         env=None,
         release_flags=release_flags,
         compdb_flags=compdb_flags,

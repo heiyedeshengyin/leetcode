@@ -713,7 +713,9 @@ public:
     ScopedWindowsConsoleUtf8 &operator=(const ScopedWindowsConsoleUtf8 &) = delete;
 
 private:
+#if defined(_WIN32)
     bool active_ = false;
+#endif
 };
 
 inline long long parse_status_kib(const std::string &line) {

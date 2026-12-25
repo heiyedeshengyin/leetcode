@@ -575,10 +575,11 @@ Windows：
 
 - 500/500 题数据完整，题号、slug、样例输入已校验；详见 `data/REPORT.md`（`warnings=[]`、`missingIds=[]`）。
 - 483/483 个 C++ 模板用 g++ 13.3、`-std=c++17 -O2` 编译通过；用空模板运行全部测试无崩溃/异常。
-- 评测框架 `include/lc.hpp` 原有 418 项自测检查，新增 3 项平台内存快照检查后共 **421 项**；Windows/MSVC 实测 421 项全部通过，模拟题目普通模式（10 PASS + 1 手动核对）和基准模式通过，内存输出为工作集 KiB；见 [`tests/README.md`](tests/README.md)。
+- 评测框架 `include/lc.hpp` 原有 418 项自测检查，新增 3 项平台内存快照检查后共 **421 项**；Windows/MSVC 实测 421 项全部通过；Windows 兼容改动后在 Linux 上复核（g++ 13.3，另用 clang++ 18.1.3 验证），421 项同样全部通过；模拟题目普通模式（10 PASS + 1 手动核对）和基准模式通过；Windows 内存输出为工作集 KiB，Linux 为 RSS；见 [`tests/README.md`](tests/README.md)。
 - 使用参考实现验证了普通函数题、设计题与特殊题型适配器的判题行为；抽样范围、逐题结果和后续修正记录见 [`tests/VALIDATION.md`](tests/VALIDATION.md)。
 - Windows 11 x64 + MSVC 14.52（Visual Studio 18.13.2，cl 19.52）实测：`lc.cmd build --all -j 16 --force` **483/483 编译通过、失败 0**；`lc.cmd test --all -j 16` 对未实现的模板得到 387 个自动判题失败、96 个手动核对文件、17 个非 C++ 跳过、0 个编译错误/超时/内部错误，与题库基线一致。
 - Windows 下已验证：普通 CMD/PowerShell 中不用开发者环境即可自动发现 MSVC，并且从 x86 开发者环境启动时会自动改用 x64 工具链；含空格和中文的项目路径可编译/运行；编译错误有可读诊断和编译命令；缺失 MSVC 时无 traceback。修改题解、`lc.hpp`、编译参数或 `lc_platform_win.cpp`（包括只改内容不改 mtime）都会触发重编译；单进程并行与多个终端并发首次构建均无对象/PDB 冲突；`clean` 只删除 `build/`。
+- Linux 下已验证：`CXX=clang++` 与默认 g++ 的编译、运行、F5 调试构建和 `compdb` 均正常；多个进程同时编译同一题时通过文件锁串行化，`exe` 与 `build.stamp` 保持一致。
 - `compile_commands.json` 覆盖 483 个 C++ 模板；Linux 上 clangd 18.1.3 对抽查文件报告 0 errors；Windows 上用 Visual Studio 自带 clangd 22.1.3 对第 1、116、430 题执行 `clangd --check=...` 均为 **0 errors**。
 - F5 调试链路已用 gdb 批量模式验证：调试构建可生成带 `-g` 信息的可执行文件，在 `Solution::twoSum` 断点处能停在对应源码行并查看参数。
 - `./lc vscode` 可从零生成 `launch.json`/`tasks.json`，默认保护内容不同的自定义文件，`--force` 可重建；`./lc compdb --debug` 可生成 Debug 参数数据库并已验证 clangd 可加载。
